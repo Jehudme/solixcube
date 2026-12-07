@@ -1,0 +1,6 @@
+package solixcube;
+
+public interface Node {
+    void render(Application app);
+    void update(Application app);
+}

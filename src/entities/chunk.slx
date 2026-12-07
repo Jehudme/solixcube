@@ -1,0 +1,1127 @@
+package solixcube;
+import raylib.*;
+import solix.collections.List;
+import solix.collections.HashMap;
+
+const int32 CHUNK_WIDTH = 16;
+const int32 CHUNK_HEIGHT = 128;
+const int32 CHUNK_DEPTH = 16;
+const int32 CHUNK_BLOCK_COUNT = CHUNK_WIDTH * CHUNK_HEIGHT * CHUNK_DEPTH;
+
+Vector3 BLOCK_SIZE = new Vector3(1.0f, 1.0f, 1.0f);
+Vector3 CHUNK_DIMENSION = new Vector3(
+    CHUNK_WIDTH * BLOCK_SIZE.x,
+    CHUNK_HEIGHT * BLOCK_SIZE.y,
+    CHUNK_DEPTH * BLOCK_SIZE.z
+);
+
+int32 floorToInt(float32 value) {
+    int32 truncated = (int32)value;
+    if (value < 0.0f && (float32)truncated != value) {
+        return truncated - 1;
+    }
+    return truncated;
+}
+
+float32 absFloat(float32 value) {
+    if (value < 0.0f) {
+        return -value;
+    }
+    return value;
+}
+
+float32 maxFloat(float32 left, float32 right) {
+    if (left > right) {
+        return left;
+    }
+    return right;
+}
+
+float32 distanceSquaredXZ(Vector3 left, Vector3 right) {
+    float32 dx = left.x - right.x;
+    float32 dz = left.z - right.z;
+    return (dx * dx) + (dz * dz);
+}
+
+Vector3 worldToChunkCoord(Vector3 world_pos) {
+    return new Vector3(
+        (float32)floorToInt((world_pos.x + (CHUNK_DIMENSION.x * 0.5f)) / CHUNK_DIMENSION.x),
+        0.0f,
+        (float32)floorToInt((world_pos.z + (CHUNK_DIMENSION.z * 0.5f)) / CHUNK_DIMENSION.z)
+    );
+}
+
+Vector3 normalizeChunkCoord(Vector3 chunk_coord) {
+    return new Vector3(
+        (float32)floorToInt(chunk_coord.x),
+        (float32)floorToInt(chunk_coord.y),
+        (float32)floorToInt(chunk_coord.z)
+    );
+}
+
+bool sameChunkCoord(Vector3 left, Vector3 right) {
+    return floorToInt(left.x) == floorToInt(right.x)
+        && floorToInt(left.y) == floorToInt(right.y)
+        && floorToInt(left.z) == floorToInt(right.z);
+}
+
+class TerrainGenerator {
+    public static int32 DEFAULT_SEED = 1337;
+
+    private static float32 hashFloat2D(int32 x, int32 z, int32 seed) {
+        int32 h = (x * 374761393) + (z * 668265263) + (seed * 1442695041);
+        h = (h ^ (h >> 13)) * 1274126177;
+        h = h ^ (h >> 16);
+        int32 masked = h & 0x7FFFFFFF;
+        return (float32)(masked % 10000) / 10000.0f;
+    }
+
+    private static float32 hashFloat3D(int32 x, int32 y, int32 z, int32 seed) {
+        int32 h = (x * 374761393) + (y * 265443576) + (z * 668265263) + (seed * 1442695041);
+        h = (h ^ (h >> 13)) * 1274126177;
+        h = h ^ (h >> 16);
+        int32 masked = h & 0x7FFFFFFF;
+        return (float32)(masked % 10000) / 10000.0f;
+    }
+
+    private static float32 smoothstep(float32 t) {
+        return t * t * (3.0f - (2.0f * t));
+    }
+
+    private static float32 lerp(float32 a, float32 b, float32 t) {
+        return a + ((b - a) * t);
+    }
+
+    private static float32 valueNoise2D(float32 x, float32 z, int32 seed) {
+        int32 ix = floorToInt(x);
+        int32 iz = floorToInt(z);
+        float32 fx = TerrainGenerator::smoothstep(x - (float32)ix);
+        float32 fz = TerrainGenerator::smoothstep(z - (float32)iz);
+
+        float32 v00 = TerrainGenerator::hashFloat2D(ix, iz, seed);
+        float32 v10 = TerrainGenerator::hashFloat2D(ix + 1, iz, seed);
+        float32 v01 = TerrainGenerator::hashFloat2D(ix, iz + 1, seed);
+        float32 v11 = TerrainGenerator::hashFloat2D(ix + 1, iz + 1, seed);
+
+        float32 nx0 = TerrainGenerator::lerp(v00, v10, fx);
+        float32 nx1 = TerrainGenerator::lerp(v01, v11, fx);
+        return TerrainGenerator::lerp(nx0, nx1, fz);
+    }
+
+    private static float32 fbm2D(float32 x, float32 z, int32 seed, int32 octaves) {
+        float32 total = 0.0f;
+        float32 amplitude = 1.0f;
+        float32 frequency = 1.0f;
+        float32 max_amp = 0.0f;
+
+        for (int32 i = 0; i < octaves; i++) {
+            total = total + (TerrainGenerator::valueNoise2D(x * frequency, z * frequency, seed + (i * 97)) * amplitude);
+            max_amp = max_amp + amplitude;
+            amplitude = amplitude * 0.5f;
+            frequency = frequency * 2.0f;
+        }
+        if (max_amp <= 0.0f) {
+            return 0.0f;
+        }
+        return total / max_amp;
+    }
+
+    public static int32 surfaceHeightAt(int32 wx, int32 wz, int32 seed) {
+        float32 n = TerrainGenerator::fbm2D((float32)wx * 0.02f, (float32)wz * 0.02f, seed, 4);
+        int32 height = 56 + floorToInt(n * 18.0f);
+        if (height < 4) {
+            return 4;
+        }
+        if (height >= CHUNK_HEIGHT - 10) {
+            return CHUNK_HEIGHT - 10;
+        }
+        return height;
+    }
+
+    private static BlockType pickOre(int32 wx, int32 by, int32 wz, int32 seed) {
+        float32 r = TerrainGenerator::hashFloat3D(wx, by, wz, seed + 503);
+        if (by < 18) {
+            if (r < 0.008f) { return BlockType::DIAMOND_ORE; }
+            if (r < 0.015f) { return BlockType::RUBY_ORE; }
+            if (r < 0.022f) { return BlockType::EMERALD_ORE; }
+        }
+        if (by < 44 && r < 0.042f) {
+            return BlockType::IRON_ORE;
+        }
+        if (r < 0.068f) {
+            return BlockType::COAL_ORE;
+        }
+        return BlockType::STONE;
+    }
+
+    private static void placeTree(Chunk chunk, int32 bx, int32 base_y, int32 bz, bool birch) {
+        BlockType log_type = birch ? BlockType::BIRCH_LOG : BlockType::LOG;
+        BlockType leaf_type = birch ? BlockType::ORANGE_LEAVES : BlockType::LEAVES;
+        int32 trunk_height = 4;
+
+        for (int32 dy = 1; dy <= trunk_height; dy++) {
+            chunk.setBlockRaw(bx, base_y + dy, bz, log_type);
+        }
+
+        int32 canopy_base = base_y + trunk_height - 1;
+        for (int32 dy = 0; dy <= 2; dy++) {
+            int32 radius = dy == 2 ? 1 : 2;
+            for (int32 dz = -radius; dz <= radius; dz++) {
+                for (int32 dx = -radius; dx <= radius; dx++) {
+                    if (dx == 0 && dz == 0 && dy < 2) {
+                        continue;
+                    }
+                    if (absFloat((float32)dx) + absFloat((float32)dz) > (float32)(radius + 1)) {
+                        continue;
+                    }
+                    chunk.setBlockRaw(bx + dx, canopy_base + dy, bz + dz, leaf_type);
+                }
+            }
+        }
+    }
+
+    public static void generate(Chunk chunk, Vector3 chunk_position) {
+        int32 seed = TerrainGenerator::DEFAULT_SEED;
+        int32 origin_x = floorToInt(chunk_position.x);
+        int32 origin_z = floorToInt(chunk_position.z);
+        uint8[] data = chunk.ensureStorage();
+        int32 active = 0;
+        int32 max_y = 0;
+        int32 y_stride = CHUNK_WIDTH;
+        int32 z_stride = CHUNK_WIDTH * CHUNK_HEIGHT;
+
+        for (int32 bz = 0; bz < CHUNK_DEPTH; bz++) {
+            int32 wz = origin_z + bz;
+            int32 z_off = bz * z_stride;
+            for (int32 bx = 0; bx < CHUNK_WIDTH; bx++) {
+                int32 wx = origin_x + bx;
+                int32 col_base = z_off + bx;
+                int32 surface_y = TerrainGenerator::surfaceHeightAt(wx, wz, seed);
+                float32 biome = TerrainGenerator::fbm2D((float32)wx * 0.006f, (float32)wz * 0.006f, seed + 101, 2);
+
+                bool is_desert = biome < 0.34f;
+                bool is_snow = biome > 0.68f || surface_y >= 70;
+
+                data[col_base] = (uint8)BlockType::GREYSTONE;
+                active = active + 1;
+
+                int32 stone_top = surface_y - 3;
+                for (int32 by = 1; by < stone_top; by++) {
+                    BlockType b_type = by < 44
+                        ? TerrainGenerator::pickOre(wx, by, wz, seed)
+                        : (TerrainGenerator::hashFloat3D(wx, by, wz, seed + 503) < 0.068f ? BlockType::COAL_ORE : BlockType::STONE);
+                    data[col_base + (by * y_stride)] = (uint8)b_type;
+                    active = active + 1;
+                }
+
+                uint8 sub_id = (uint8)(is_desert ? BlockType::SAND : BlockType::DIRT);
+                for (int32 by = stone_top; by < surface_y; by++) {
+                    data[col_base + (by * y_stride)] = sub_id;
+                    active = active + 1;
+                }
+
+                BlockType top_type = BlockType::GRASS;
+                if (is_desert) {
+                    top_type = TerrainGenerator::hashFloat2D(wx, wz, seed + 211) < 0.25f
+                        ? BlockType::RED_SAND
+                        : BlockType::SAND;
+                } else if (is_snow) {
+                    top_type = surface_y >= 71 ? BlockType::SNOW : BlockType::SNOW_DIRT;
+                }
+                data[col_base + (surface_y * y_stride)] = (uint8)top_type;
+                active = active + 1;
+                if (surface_y > max_y) {
+                    max_y = surface_y;
+                }
+
+                if (!is_desert && !is_snow && bx >= 2 && bx <= CHUNK_WIDTH - 3 && bz >= 2 && bz <= CHUNK_DEPTH - 3) {
+                    float32 tree_roll = TerrainGenerator::hashFloat2D(wx, wz, seed + 709);
+                    if (tree_roll < 0.014f) {
+                        bool birch = TerrainGenerator::hashFloat2D(wx, wz, seed + 809) < 0.35f;
+                        chunk.setGeneratedStats(active, max_y);
+                        TerrainGenerator::placeTree(chunk, bx, surface_y, bz, birch);
+                        active = chunk.active_count;
+                        max_y = chunk.max_by;
+                    }
+                }
+            }
+        }
+        chunk.setGeneratedStats(active, max_y);
+        chunk.markDirty();
+    }
+}
+
+class Chunk implements Node {
+    uint8[] block_types;
+    Mesh gpu_mesh;
+    int32 face_count;
+    Vector3 chunk_coord;
+    Vector3 position;
+    int32 active_count;
+    int32 max_by;
+    bool is_dirty;
+
+    public Chunk(Vector3 chunk_position) {
+        this.chunk_coord = new Vector3(
+            (float32)floorToInt(chunk_position.x),
+            (float32)floorToInt(chunk_position.y),
+            (float32)floorToInt(chunk_position.z)
+        );
+        this.position = new Vector3(
+            (this.chunk_coord.x * CHUNK_DIMENSION.x) - (CHUNK_DIMENSION.x * 0.5f),
+            (this.chunk_coord.y * CHUNK_DIMENSION.y) - (CHUNK_DIMENSION.y * 0.5f),
+            (this.chunk_coord.z * CHUNK_DIMENSION.z) - (CHUNK_DIMENSION.z * 0.5f)
+        );
+        this.block_types = null;
+        this.gpu_mesh = null;
+        this.face_count = 0;
+        this.active_count = 0;
+        this.max_by = 0;
+        this.is_dirty = true;
+        TerrainGenerator::generate(this, this.position);
+    }
+
+    public uint8[] ensureStorage() {
+        if (this.block_types == null) {
+            this.block_types = new uint8[CHUNK_BLOCK_COUNT];
+        }
+        return this.block_types;
+    }
+
+    public void setGeneratedStats(int32 active, int32 max_y) {
+        this.active_count = active;
+        this.max_by = max_y;
+    }
+
+    public void unload() {
+        if (this.gpu_mesh != null) {
+            UnloadMesh(this.gpu_mesh);
+            this.gpu_mesh = null;
+        }
+        this.face_count = 0;
+    }
+
+    private bool isGridInBounds(int32 bx, int32 by, int32 bz) {
+        return bx >= 0 && bx < CHUNK_WIDTH
+            && by >= 0 && by < CHUNK_HEIGHT
+            && bz >= 0 && bz < CHUNK_DEPTH;
+    }
+
+    private (int32, int32, int32) localToGridCoords(Vector3 local_pos) {
+        int32 bx = floorToInt(local_pos.x / BLOCK_SIZE.x);
+        int32 by = floorToInt(local_pos.y / BLOCK_SIZE.y);
+        int32 bz = floorToInt(local_pos.z / BLOCK_SIZE.z);
+        return (bx, by, bz);
+    }
+
+    private int32 toIndex(Vector3 local_pos) {
+        (int32, int32, int32) coords = this.localToGridCoords(local_pos);
+        assert(this.isGridInBounds(coords[0], coords[1], coords[2]));
+        return coords[0] + (coords[1] * CHUNK_WIDTH) + (coords[2] * CHUNK_WIDTH * CHUNK_HEIGHT);
+    }
+
+    public bool contains(Vector3 local_pos) {
+        (int32, int32, int32) coords = this.localToGridCoords(local_pos);
+        return this.isGridInBounds(coords[0], coords[1], coords[2]);
+    }
+
+    public Vector3 center() {
+        return new Vector3(
+            this.position.x + (CHUNK_DIMENSION.x * 0.5f),
+            this.position.y + (CHUNK_DIMENSION.y * 0.5f),
+            this.position.z + (CHUNK_DIMENSION.z * 0.5f)
+        );
+    }
+
+    public Vector3 toLocal(Vector3 world_pos) {
+        return new Vector3(
+            world_pos.x - this.position.x,
+            world_pos.y - this.position.y,
+            world_pos.z - this.position.z
+        );
+    }
+
+    public Vector3 toWorld(Vector3 local_pos) {
+        return new Vector3(
+            this.position.x + local_pos.x,
+            this.position.y + local_pos.y,
+            this.position.z + local_pos.z
+        );
+    }
+
+    public void setBlock(Vector3 local_pos, Block block) {
+        uint8 next_id = (uint8)0;
+        if (block != null) {
+            next_id = (uint8)block.type;
+        }
+        if (this.block_types == null) {
+            if (next_id == (uint8)0) {
+                return;
+            }
+            this.block_types = new uint8[CHUNK_BLOCK_COUNT];
+        }
+        int32 index = this.toIndex(local_pos);
+        uint8 previous_id = this.block_types[index];
+        if (previous_id == (uint8)0 && next_id != (uint8)0) {
+            this.active_count = this.active_count + 1;
+        } else if (previous_id != (uint8)0 && next_id == (uint8)0) {
+            this.active_count = this.active_count - 1;
+        }
+        this.block_types[index] = next_id;
+        int32 by = (index / CHUNK_WIDTH) % CHUNK_HEIGHT;
+        if (next_id != (uint8)0 && by > this.max_by) {
+            this.max_by = by;
+        }
+        this.is_dirty = true;
+    }
+
+    public void setBlockRaw(int32 bx, int32 by, int32 bz, BlockType type) {
+        if (!this.isGridInBounds(bx, by, bz)) {
+            return;
+        }
+        uint8 next_id = (uint8)type;
+        if (this.block_types == null) {
+            if (next_id == (uint8)0) {
+                return;
+            }
+            this.block_types = new uint8[CHUNK_BLOCK_COUNT];
+        }
+        int32 index = bx + (by * CHUNK_WIDTH) + (bz * CHUNK_WIDTH * CHUNK_HEIGHT);
+        uint8 prev_id = this.block_types[index];
+        if (prev_id == (uint8)0 && next_id != (uint8)0) {
+            this.active_count = this.active_count + 1;
+            if (by > this.max_by) {
+                this.max_by = by;
+            }
+        } else if (prev_id != (uint8)0 && next_id == (uint8)0) {
+            this.active_count = this.active_count - 1;
+        }
+        this.block_types[index] = next_id;
+    }
+
+    public uint8 getBlockIdRaw(int32 bx, int32 by, int32 bz) {
+        if (!this.isGridInBounds(bx, by, bz) || this.block_types == null) {
+            return (uint8)0;
+        }
+        int32 index = bx + (by * CHUNK_WIDTH) + (bz * CHUNK_WIDTH * CHUNK_HEIGHT);
+        return this.block_types[index];
+    }
+
+    public void markDirty() {
+        this.is_dirty = true;
+    }
+
+    private bool isFaceVisible(Application app, int32 nx, int32 ny, int32 nz, uint8 self_id) {
+        if (this.block_types == null) {
+            return true;
+        }
+        if (ny < 0 || ny >= CHUNK_HEIGHT) {
+            return true;
+        }
+        uint8 neighbor_id = (uint8)0;
+        if (nx >= 0 && nx < CHUNK_WIDTH && nz >= 0 && nz < CHUNK_DEPTH) {
+            int32 neighbor_idx = nx + (ny * CHUNK_WIDTH) + (nz * CHUNK_WIDTH * CHUNK_HEIGHT);
+            neighbor_id = this.block_types[neighbor_idx];
+        } else {
+            int32 dx = nx < 0 ? -1 : (nx >= CHUNK_WIDTH ? 1 : 0);
+            int32 dz = nz < 0 ? -1 : (nz >= CHUNK_DEPTH ? 1 : 0);
+            int32 adj_bx = nx - (dx * CHUNK_WIDTH);
+            int32 adj_bz = nz - (dz * CHUNK_DEPTH);
+            Chunk neighbor_chunk = app != null
+                ? app.chunks.get(new Vector3(this.chunk_coord.x + (float32)dx, 0.0f, this.chunk_coord.z + (float32)dz))
+                : null;
+            if (neighbor_chunk != null) {
+                neighbor_id = neighbor_chunk.getBlockIdRaw(adj_bx, ny, adj_bz);
+            } else {
+                int32 wx = floorToInt(this.position.x) + nx;
+                int32 wz = floorToInt(this.position.z) + nz;
+                int32 approx_surface = TerrainGenerator::surfaceHeightAt(wx, wz, TerrainGenerator::DEFAULT_SEED);
+                if (ny <= approx_surface) {
+                    return false;
+                }
+                return true;
+            }
+        }
+        if (neighbor_id == (uint8)0) {
+            return true;
+        }
+        BlockInfo neighbor_info = BlockAtlas::getInfoById((int32)neighbor_id);
+        if (neighbor_info != null && neighbor_info.is_solid && !neighbor_info.is_transparent) {
+            return false;
+        }
+        return neighbor_id != self_id;
+    }
+
+    private int32 pushQuadToScratch(
+        int32 quad_idx,
+        float32 x0, float32 y0, float32 z0,
+        float32 x1, float32 y1, float32 z1,
+        float32 x2, float32 y2, float32 z2,
+        float32 x3, float32 y3, float32 z3,
+        FaceUV uv,
+        uint8 shade
+    ) {
+        if (quad_idx >= Chunks::MAX_SCRATCH_QUADS) {
+            return quad_idx;
+        }
+        float32[] verts = Chunks::scratch_verts;
+        float32[] uvs = Chunks::scratch_uvs;
+        uint8[] cols = Chunks::scratch_cols;
+
+        int32 vo = quad_idx * 12;
+        verts[vo] = x0;     verts[vo + 1] = y0;  verts[vo + 2] = z0;
+        verts[vo + 3] = x1; verts[vo + 4] = y1;  verts[vo + 5] = z1;
+        verts[vo + 6] = x2; verts[vo + 7] = y2;  verts[vo + 8] = z2;
+        verts[vo + 9] = x3; verts[vo + 10] = y3; verts[vo + 11] = z3;
+
+        int32 uo = quad_idx * 8;
+        uvs[uo] = uv.u0;     uvs[uo + 1] = uv.v1;
+        uvs[uo + 2] = uv.u1; uvs[uo + 3] = uv.v1;
+        uvs[uo + 4] = uv.u1; uvs[uo + 5] = uv.v0;
+        uvs[uo + 6] = uv.u0; uvs[uo + 7] = uv.v0;
+
+        int32 co = quad_idx * 16;
+        uint8 a = (uint8)255;
+        cols[co] = shade;      cols[co + 1] = shade;  cols[co + 2] = shade;  cols[co + 3] = a;
+        cols[co + 4] = shade;  cols[co + 5] = shade;  cols[co + 6] = shade;  cols[co + 7] = a;
+        cols[co + 8] = shade;  cols[co + 9] = shade;  cols[co + 10] = shade; cols[co + 11] = a;
+        cols[co + 12] = shade; cols[co + 13] = shade; cols[co + 14] = shade; cols[co + 15] = a;
+
+        return quad_idx + 1;
+    }
+
+    private bool isNeighborTransparentOrDiff(uint8 neighbor_id, uint8 self_id) {
+        if (neighbor_id == (uint8)0) {
+            return true;
+        }
+        if (BlockAtlas::opaque_by_id[(int32)neighbor_id]) {
+            return false;
+        }
+        return neighbor_id != self_id;
+    }
+
+    public void rebuildMesh(Application app) {
+        this.unload();
+        if (this.active_count == 0 || this.block_types == null) {
+            this.is_dirty = false;
+            return;
+        }
+
+        Chunks::ensureScratchBuffers();
+        uint8[] data = this.block_types;
+        int32 quad_count = 0;
+        float32 ox = this.position.x;
+        float32 oy = this.position.y;
+        float32 oz = this.position.z;
+        int32 y_limit = this.max_by;
+        if (y_limit >= CHUNK_HEIGHT) {
+            y_limit = CHUNK_HEIGHT - 1;
+        }
+
+        Chunk left_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x - 1.0f, 0.0f, this.chunk_coord.z)) : null;
+        Chunk right_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x + 1.0f, 0.0f, this.chunk_coord.z)) : null;
+        Chunk back_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x, 0.0f, this.chunk_coord.z - 1.0f)) : null;
+        Chunk front_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x, 0.0f, this.chunk_coord.z + 1.0f)) : null;
+
+        uint8[] left_data = left_c != null ? left_c.block_types : null;
+        uint8[] right_data = right_c != null ? right_c.block_types : null;
+        uint8[] back_data = back_c != null ? back_c.block_types : null;
+        uint8[] front_data = front_c != null ? front_c.block_types : null;
+
+        int32 origin_wx = floorToInt(ox);
+        int32 origin_wz = floorToInt(oz);
+        int32[] left_surf = left_data == null ? new int32[CHUNK_DEPTH] : null;
+        int32[] right_surf = right_data == null ? new int32[CHUNK_DEPTH] : null;
+        int32[] back_surf = back_data == null ? new int32[CHUNK_WIDTH] : null;
+        int32[] front_surf = front_data == null ? new int32[CHUNK_WIDTH] : null;
+
+        if (left_surf != null) {
+            for (int32 i = 0; i < CHUNK_DEPTH; i++) {
+                left_surf[i] = TerrainGenerator::surfaceHeightAt(origin_wx - 1, origin_wz + i, TerrainGenerator::DEFAULT_SEED);
+            }
+        }
+        if (right_surf != null) {
+            for (int32 i = 0; i < CHUNK_DEPTH; i++) {
+                right_surf[i] = TerrainGenerator::surfaceHeightAt(origin_wx + CHUNK_WIDTH, origin_wz + i, TerrainGenerator::DEFAULT_SEED);
+            }
+        }
+        if (back_surf != null) {
+            for (int32 i = 0; i < CHUNK_WIDTH; i++) {
+                back_surf[i] = TerrainGenerator::surfaceHeightAt(origin_wx + i, origin_wz - 1, TerrainGenerator::DEFAULT_SEED);
+            }
+        }
+        if (front_surf != null) {
+            for (int32 i = 0; i < CHUNK_WIDTH; i++) {
+                front_surf[i] = TerrainGenerator::surfaceHeightAt(origin_wx + i, origin_wz + CHUNK_DEPTH, TerrainGenerator::DEFAULT_SEED);
+            }
+        }
+
+        int32 z_stride = CHUNK_WIDTH * CHUNK_HEIGHT;
+        BlockInfo[] info_table = BlockAtlas::info_by_id;
+
+        for (int32 bz = 0; bz < CHUNK_DEPTH; bz++) {
+            int32 z_off = bz * z_stride;
+            float32 z0 = oz + (bz * BLOCK_SIZE.z);
+            float32 z1 = z0 + BLOCK_SIZE.z;
+            for (int32 by = 0; by <= y_limit; by++) {
+                int32 y_off = z_off + (by * CHUNK_WIDTH);
+                float32 y0 = oy + (by * BLOCK_SIZE.y);
+                float32 y1 = y0 + BLOCK_SIZE.y;
+                for (int32 bx = 0; bx < CHUNK_WIDTH; bx++) {
+                    int32 idx = y_off + bx;
+                    uint8 block_id = data[idx];
+                    if (block_id == (uint8)0) {
+                        continue;
+                    }
+                    BlockInfo block_info = info_table[(int32)block_id];
+                    if (block_info == null) {
+                        continue;
+                    }
+                    float32 x0 = ox + (bx * BLOCK_SIZE.x);
+                    float32 x1 = x0 + BLOCK_SIZE.x;
+
+                    bool show_top = by == CHUNK_HEIGHT - 1 || this.isNeighborTransparentOrDiff(data[idx + CHUNK_WIDTH], block_id);
+                    if (show_top) {
+                        quad_count = this.pushQuadToScratch(
+                            quad_count,
+                            x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0,
+                            block_info.getFaceUV(BlockFace::TOP),
+                            (uint8)255
+                        );
+                    }
+
+                    bool show_bottom = by == 0 || this.isNeighborTransparentOrDiff(data[idx - CHUNK_WIDTH], block_id);
+                    if (show_bottom) {
+                        quad_count = this.pushQuadToScratch(
+                            quad_count,
+                            x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1,
+                            block_info.getFaceUV(BlockFace::BOTTOM),
+                            (uint8)165
+                        );
+                    }
+
+                    bool show_left = false;
+                    if (bx > 0) {
+                        show_left = this.isNeighborTransparentOrDiff(data[idx - 1], block_id);
+                    } else if (left_data != null) {
+                        show_left = this.isNeighborTransparentOrDiff(left_data[z_off + (by * CHUNK_WIDTH) + (CHUNK_WIDTH - 1)], block_id);
+                    } else {
+                        show_left = by > left_surf[bz];
+                    }
+                    if (show_left) {
+                        quad_count = this.pushQuadToScratch(
+                            quad_count,
+                            x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0,
+                            block_info.getFaceUV(BlockFace::LEFT),
+                            (uint8)205
+                        );
+                    }
+
+                    bool show_right = false;
+                    if (bx < CHUNK_WIDTH - 1) {
+                        show_right = this.isNeighborTransparentOrDiff(data[idx + 1], block_id);
+                    } else if (right_data != null) {
+                        show_right = this.isNeighborTransparentOrDiff(right_data[z_off + (by * CHUNK_WIDTH)], block_id);
+                    } else {
+                        show_right = by > right_surf[bz];
+                    }
+                    if (show_right) {
+                        quad_count = this.pushQuadToScratch(
+                            quad_count,
+                            x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1,
+                            block_info.getFaceUV(BlockFace::RIGHT),
+                            (uint8)205
+                        );
+                    }
+
+                    bool show_front = false;
+                    if (bz < CHUNK_DEPTH - 1) {
+                        show_front = this.isNeighborTransparentOrDiff(data[idx + z_stride], block_id);
+                    } else if (front_data != null) {
+                        show_front = this.isNeighborTransparentOrDiff(front_data[(by * CHUNK_WIDTH) + bx], block_id);
+                    } else {
+                        show_front = by > front_surf[bx];
+                    }
+                    if (show_front) {
+                        quad_count = this.pushQuadToScratch(
+                            quad_count,
+                            x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1,
+                            block_info.getFaceUV(BlockFace::FRONT),
+                            (uint8)230
+                        );
+                    }
+
+                    bool show_back = false;
+                    if (bz > 0) {
+                        show_back = this.isNeighborTransparentOrDiff(data[idx - z_stride], block_id);
+                    } else if (back_data != null) {
+                        show_back = this.isNeighborTransparentOrDiff(back_data[((CHUNK_DEPTH - 1) * z_stride) + (by * CHUNK_WIDTH) + bx], block_id);
+                    } else {
+                        show_back = by > back_surf[bx];
+                    }
+                    if (show_back) {
+                        quad_count = this.pushQuadToScratch(
+                            quad_count,
+                            x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0,
+                            block_info.getFaceUV(BlockFace::BACK),
+                            (uint8)230
+                        );
+                    }
+                }
+            }
+        }
+
+        this.face_count = quad_count;
+        if (quad_count > 0) {
+            Mesh mesh = new Mesh();
+            UploadMeshQuads(
+                mesh,
+                Chunks::scratch_verts,
+                Chunks::scratch_uvs,
+                Chunks::scratch_cols,
+                quad_count * 4
+            );
+            this.gpu_mesh = mesh;
+        }
+        this.is_dirty = false;
+    }
+
+    public Block getBlock(Vector3 local_pos) {
+        if (!this.contains(local_pos) || this.block_types == null) {
+            return null;
+        }
+        uint8 block_id = this.block_types[this.toIndex(local_pos)];
+        if (block_id == (uint8)0) {
+            return null;
+        }
+        BlockInfo info = BlockAtlas::getInfoById((int32)block_id);
+        if (info == null) {
+            return null;
+        }
+        return new Block(info.type);
+    }
+
+    public Chunk getChunkAt(Vector3 world_pos) {
+        if (!this.contains(this.toLocal(world_pos))) {
+            return null;
+        }
+        return this;
+    }
+
+    public void setBlockAt(Vector3 world_pos, Block block) {
+        this.setBlock(this.toLocal(world_pos), block);
+    }
+
+    public Block getBlockAt(Vector3 world_pos) {
+        return this.getBlock(this.toLocal(world_pos));
+    }
+
+    public void render(Application app) {
+        if (this.gpu_mesh != null) {
+            DrawMesh(this.gpu_mesh, BlockAtlas::chunk_material, Chunks::identity_matrix);
+        }
+        if (app.player.show_debug) {
+            DrawCubeWires(
+                this.center(),
+                CHUNK_DIMENSION.x,
+                CHUNK_DIMENSION.y,
+                CHUNK_DIMENSION.z,
+                Color::ORANGE
+            );
+        }
+    }
+
+    public void update(Application app) {
+        if (this.is_dirty) {
+            this.rebuildMesh(app);
+        }
+    }
+}
+
+public class Chunks implements Node {
+    public static int32 MAX_SCRATCH_QUADS = 8192;
+    public static float32[] scratch_verts = null;
+    public static float32[] scratch_uvs = null;
+    public static uint8[] scratch_cols = null;
+    public static Matrix identity_matrix = Matrix::identity();
+
+    public static void ensureScratchBuffers() {
+        if (Chunks::scratch_verts != null) {
+            return;
+        }
+        Chunks::scratch_verts = new float32[Chunks::MAX_SCRATCH_QUADS * 12];
+        Chunks::scratch_uvs = new float32[Chunks::MAX_SCRATCH_QUADS * 8];
+        Chunks::scratch_cols = new uint8[Chunks::MAX_SCRATCH_QUADS * 16];
+    }
+
+    HashMap<Vector3, Chunk> chunks;
+    List<Chunk> cached_chunks;
+
+    public float32 render_distance = 100.0f;
+    public float32 update_distance = 100.0f;
+    public float32 raycast_max_distance = 16.0f;
+
+    Vector3 last_stream_chunk;
+    bool has_streamed;
+
+    public Chunks() {
+        this.chunks = new HashMap<Vector3, Chunk>(
+            16,
+            (Vector3 coord) => (floorToInt(coord.x) * 73856093) ^ (floorToInt(coord.y) * 19349663) ^ (floorToInt(coord.z) * 83492791),
+            (Vector3 left, Vector3 right) => sameChunkCoord(left, right)
+        );
+        this.cached_chunks = new List<Chunk>();
+        this.last_stream_chunk = new Vector3(0.0f, 0.0f, 0.0f);
+        this.has_streamed = false;
+    }
+
+    public void add(Vector3 chunk_position) {
+        Vector3 key = normalizeChunkCoord(chunk_position);
+        if (this.chunks.contains_key(key)) {
+            return;
+        }
+        Chunk chunk = new Chunk(key);
+        this.chunks.put(key, chunk);
+        this.cached_chunks.add(chunk);
+    }
+
+    public bool contains(Vector3 chunk_position) {
+        return this.chunks.contains_key(normalizeChunkCoord(chunk_position));
+    }
+
+    public Chunk get(Vector3 chunk_position) {
+        Vector3 key = normalizeChunkCoord(chunk_position);
+        if (!this.chunks.contains_key(key)) {
+            return null;
+        }
+        return this.chunks.get(key);
+    }
+
+    public Chunk getChunkAt(Vector3 world_position) {
+        return this.get(worldToChunkCoord(world_position));
+    }
+
+    public void remove(Vector3 chunk_position) {
+        Vector3 key = normalizeChunkCoord(chunk_position);
+        assert(this.chunks.contains_key(key));
+        Chunk removed = this.chunks.remove(key);
+        if (removed != null) {
+            removed.unload();
+        }
+        this.cached_chunks = this.chunks.values();
+    }
+
+    public void setBlock(Vector3 world_position, Block block) {
+        Vector3 chunk_coord = worldToChunkCoord(world_position);
+        if (!this.contains(chunk_coord)) {
+            this.add(chunk_coord);
+        }
+        Chunk chunk = this.get(chunk_coord);
+        chunk.setBlockAt(world_position, block);
+
+        Vector3 local_pos = chunk.toLocal(world_position);
+        int32 bx = floorToInt(local_pos.x / BLOCK_SIZE.x);
+        int32 bz = floorToInt(local_pos.z / BLOCK_SIZE.z);
+        if (bx == 0) {
+            Chunk adj = this.get(new Vector3(chunk_coord.x - 1.0f, 0.0f, chunk_coord.z));
+            if (adj != null) { adj.markDirty(); }
+        } else if (bx == CHUNK_WIDTH - 1) {
+            Chunk adj = this.get(new Vector3(chunk_coord.x + 1.0f, 0.0f, chunk_coord.z));
+            if (adj != null) { adj.markDirty(); }
+        }
+        if (bz == 0) {
+            Chunk adj = this.get(new Vector3(chunk_coord.x, 0.0f, chunk_coord.z - 1.0f));
+            if (adj != null) { adj.markDirty(); }
+        } else if (bz == CHUNK_DEPTH - 1) {
+            Chunk adj = this.get(new Vector3(chunk_coord.x, 0.0f, chunk_coord.z + 1.0f));
+            if (adj != null) { adj.markDirty(); }
+        }
+    }
+
+    public Block getBlock(Vector3 world_position) {
+        Chunk chunk = this.getChunkAt(world_position);
+        if (chunk == null) {
+            return null;
+        }
+        return chunk.getBlockAt(world_position);
+    }
+
+    public tuple<Vector3, Block, float32, BlockFace, Vector3, Block, BlockFace> findBlock(Vector3 world_position, Vector3 direction) {
+        float32 dir_len_sq = (direction.x * direction.x) + (direction.y * direction.y) + (direction.z * direction.z);
+        if (dir_len_sq <= 0.0000001f) {
+            return null;
+        }
+
+        int32 vx = floorToInt(world_position.x / BLOCK_SIZE.x);
+        int32 vy = floorToInt(world_position.y / BLOCK_SIZE.y);
+        int32 vz = floorToInt(world_position.z / BLOCK_SIZE.z);
+
+        int32 step_x = 0;
+        if (direction.x > 0.0f) { step_x = 1; } else if (direction.x < 0.0f) { step_x = -1; }
+        int32 step_y = 0;
+        if (direction.y > 0.0f) { step_y = 1; } else if (direction.y < 0.0f) { step_y = -1; }
+        int32 step_z = 0;
+        if (direction.z > 0.0f) { step_z = 1; } else if (direction.z < 0.0f) { step_z = -1; }
+
+        float32 huge = 1000000000.0f;
+        float32 t_delta_x = huge;
+        float32 t_max_x = huge;
+        if (step_x != 0) {
+            t_delta_x = absFloat(BLOCK_SIZE.x / direction.x);
+            float32 next_x = (vx + (step_x > 0 ? 1 : 0)) * BLOCK_SIZE.x;
+            t_max_x = (next_x - world_position.x) / direction.x;
+        }
+
+        float32 t_delta_y = huge;
+        float32 t_max_y = huge;
+        if (step_y != 0) {
+            t_delta_y = absFloat(BLOCK_SIZE.y / direction.y);
+            float32 next_y = (vy + (step_y > 0 ? 1 : 0)) * BLOCK_SIZE.y;
+            t_max_y = (next_y - world_position.y) / direction.y;
+        }
+
+        float32 t_delta_z = huge;
+        float32 t_max_z = huge;
+        if (step_z != 0) {
+            t_delta_z = absFloat(BLOCK_SIZE.z / direction.z);
+            float32 next_z = (vz + (step_z > 0 ? 1 : 0)) * BLOCK_SIZE.z;
+            t_max_z = (next_z - world_position.z) / direction.z;
+        }
+
+        float32 traveled = 0.0f;
+        int32 prev_vx = vx;
+        int32 prev_vy = vy;
+        int32 prev_vz = vz;
+        BlockFace hit_face = BlockFace::TOP;
+        BlockFace neighbor_face = BlockFace::BOTTOM;
+
+        while (traveled <= this.raycast_max_distance) {
+            Vector3 hit_pos = new Vector3(
+                (vx + 0.5f) * BLOCK_SIZE.x,
+                (vy + 0.5f) * BLOCK_SIZE.y,
+                (vz + 0.5f) * BLOCK_SIZE.z
+            );
+            Block hit = this.getBlock(hit_pos);
+            if (hit != null) {
+                Vector3 neighbor_pos = new Vector3(
+                    (prev_vx + 0.5f) * BLOCK_SIZE.x,
+                    (prev_vy + 0.5f) * BLOCK_SIZE.y,
+                    (prev_vz + 0.5f) * BLOCK_SIZE.z
+                );
+                Block neighbor_block = this.getBlock(neighbor_pos);
+                return (hit_pos, hit, traveled, hit_face, neighbor_pos, neighbor_block, neighbor_face);
+            }
+
+            prev_vx = vx;
+            prev_vy = vy;
+            prev_vz = vz;
+
+            if (t_max_x <= t_max_y && t_max_x <= t_max_z) {
+                traveled = t_max_x;
+                t_max_x = t_max_x + t_delta_x;
+                vx = vx + step_x;
+                if (step_x > 0) {
+                    hit_face = BlockFace::LEFT;
+                    neighbor_face = BlockFace::RIGHT;
+                } else {
+                    hit_face = BlockFace::RIGHT;
+                    neighbor_face = BlockFace::LEFT;
+                }
+            } else if (t_max_y <= t_max_z) {
+                traveled = t_max_y;
+                t_max_y = t_max_y + t_delta_y;
+                vy = vy + step_y;
+                if (step_y > 0) {
+                    hit_face = BlockFace::BOTTOM;
+                    neighbor_face = BlockFace::TOP;
+                } else {
+                    hit_face = BlockFace::TOP;
+                    neighbor_face = BlockFace::BOTTOM;
+                }
+            } else {
+                traveled = t_max_z;
+                t_max_z = t_max_z + t_delta_z;
+                vz = vz + step_z;
+                if (step_z > 0) {
+                    hit_face = BlockFace::BACK;
+                    neighbor_face = BlockFace::FRONT;
+                } else {
+                    hit_face = BlockFace::FRONT;
+                    neighbor_face = BlockFace::BACK;
+                }
+            }
+        }
+        return null;
+    }
+
+    private bool streamChunksAround(Vector3 player_pos, Vector3 player_chunk) {
+        float64 start_time = GetTime();
+        float64 budget_seconds = 0.0025;
+        float32 keep_distance = maxFloat(this.render_distance, this.update_distance);
+        float32 keep_dist_sq = keep_distance * keep_distance;
+
+        List<Vector3> keys = this.chunks.keys();
+        bool removed_any = false;
+        for (int32 idx = 0; idx < keys.size(); idx++) {
+            Vector3 key = keys.get(idx);
+            Chunk chunk = this.chunks.get(key);
+            if (distanceSquaredXZ(chunk.center(), player_pos) > keep_dist_sq) {
+                chunk.unload();
+                this.chunks.remove(key);
+                removed_any = true;
+            }
+        }
+
+        int32 rx = floorToInt(keep_distance / CHUNK_DIMENSION.x) + 1;
+        int32 rz = floorToInt(keep_distance / CHUNK_DIMENSION.z) + 1;
+        int32 base_cx = floorToInt(player_chunk.x);
+        int32 base_cz = floorToInt(player_chunk.z);
+
+        bool all_loaded = true;
+        bool added_any = false;
+
+        Vector3 probe = new Vector3(0.0f, 0.0f, 0.0f);
+        while (true) {
+            float32 best_dist_sq = keep_dist_sq + 1.0f;
+            int32 best_cx = 0;
+            int32 best_cz = 0;
+            bool found = false;
+
+            for (int32 cz = base_cz - rz; cz <= base_cz + rz; cz++) {
+                probe.z = (float32)cz;
+                float32 center_z = cz * CHUNK_DIMENSION.z;
+                for (int32 cx = base_cx - rx; cx <= base_cx + rx; cx++) {
+                    probe.x = (float32)cx;
+                    if (this.chunks.contains_key(probe)) {
+                        continue;
+                    }
+                    float32 dx = (cx * CHUNK_DIMENSION.x) - player_pos.x;
+                    float32 dz = center_z - player_pos.z;
+                    float32 d2 = (dx * dx) + (dz * dz);
+                    if (d2 <= keep_dist_sq && (!found || d2 < best_dist_sq)) {
+                        best_dist_sq = d2;
+                        best_cx = cx;
+                        best_cz = cz;
+                        found = true;
+                    }
+                }
+            }
+
+            if (!found) {
+                break;
+            }
+
+            Vector3 best_coord = new Vector3((float32)best_cx, 0.0f, (float32)best_cz);
+            this.chunks.put(best_coord, new Chunk(best_coord));
+            added_any = true;
+
+            if (this.has_streamed || (GetTime() - start_time) >= budget_seconds) {
+                all_loaded = false;
+                break;
+            }
+        }
+
+        if (removed_any || added_any) {
+            this.cached_chunks = this.chunks.values();
+        }
+        return all_loaded;
+    }
+
+    public tuple<int32, int32, int32, int32, int32> debugStats(Vector3 player_pos) {
+        float32 render_dist_sq = this.render_distance * this.render_distance;
+        int32 loaded = this.cached_chunks.size();
+        int32 rendered = 0;
+        int32 dirty = 0;
+        int32 faces = 0;
+        int32 blocks = 0;
+
+        for (int32 idx = 0; idx < loaded; idx++) {
+            Chunk chunk = this.cached_chunks.get(idx);
+            if (distanceSquaredXZ(chunk.center(), player_pos) <= render_dist_sq) {
+                rendered = rendered + 1;
+            }
+            if (chunk.is_dirty) {
+                dirty = dirty + 1;
+            }
+            faces = faces + chunk.face_count;
+            blocks = blocks + chunk.active_count;
+        }
+        return (loaded, rendered, dirty, faces, blocks);
+    }
+
+    public int32 loadedChunkCount() {
+        return this.cached_chunks.size();
+    }
+
+    public void render(Application app) {
+        Vector3 player_pos = app.player.position();
+        Vector3 look = app.player.lookDirection();
+        float32 render_dist_sq = this.render_distance * this.render_distance;
+
+        for (int32 idx = 0; idx < this.cached_chunks.size(); idx++) {
+            Chunk chunk = this.cached_chunks.get(idx);
+            Vector3 c = chunk.center();
+            float32 dx = c.x - player_pos.x;
+            float32 dz = c.z - player_pos.z;
+            float32 dist_sq = (dx * dx) + (dz * dz);
+            if (dist_sq > render_dist_sq) {
+                continue;
+            }
+            if (dist_sq > 576.0f) {
+                float32 dot_pad = (dx * look.x) + (dz * look.z) + 18.0f;
+                if (dot_pad < 0.0f || (dot_pad * dot_pad) < (0.18f * dist_sq)) {
+                    continue;
+                }
+            }
+            chunk.render(app);
+        }
+    }
+
+    public void update(Application app) {
+        Vector3 player_pos = app.player.position();
+        Vector3 player_chunk = worldToChunkCoord(player_pos);
+
+        if (!this.has_streamed
+            || !sameChunkCoord(player_chunk, this.last_stream_chunk))
+        {
+            bool done = this.streamChunksAround(player_pos, player_chunk);
+            if (done) {
+                this.last_stream_chunk = player_chunk;
+                this.has_streamed = true;
+            } else {
+                this.has_streamed = false;
+            }
+        }
+
+        float64 remesh_start = GetTime();
+        float64 remesh_budget_seconds = 0.0025;
+        float32 update_dist_sq = this.update_distance * this.update_distance;
+
+        while (true) {
+            Chunk best_chunk = null;
+            float32 best_dist_sq = update_dist_sq + 1.0f;
+
+            for (int32 idx = 0; idx < this.cached_chunks.size(); idx++) {
+                Chunk chunk = this.cached_chunks.get(idx);
+                if (!chunk.is_dirty) {
+                    continue;
+                }
+                float32 d2 = distanceSquaredXZ(chunk.center(), player_pos);
+                if (d2 <= update_dist_sq && (best_chunk == null || d2 < best_dist_sq)) {
+                    best_chunk = chunk;
+                    best_dist_sq = d2;
+                }
+            }
+
+            if (best_chunk == null) {
+                break;
+            }
+
+            best_chunk.update(app);
+
+            if (this.has_streamed || (GetTime() - remesh_start) >= remesh_budget_seconds) {
+                break;
+            }
+        }
+    }
+}

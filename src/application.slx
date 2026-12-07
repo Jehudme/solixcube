@@ -1,0 +1,52 @@
+
+import raylib.*;
+
+class Application implements Node {
+    Player player;
+    Chunks chunks;
+
+    public void run() {
+        InitWindow(800, 600, "SolixCube");
+        SetTargetFPS(60);
+        BlockAtlas::init();
+        this.player = new Player(new Vector3(0.0f, 14.0f, 0.0f));
+        this.chunks = new Chunks();
+
+        chunks.setBlock(new Vector3(0.0f, 0.0f, 0.0f), new Block(BlockType::GRASS));
+
+        while(!WindowShouldClose()) {
+            this.update(this);
+            this.render(this);
+        }
+    }
+
+    public void render(Application app) {
+        BeginDrawing();
+        ClearBackground(Color::RAYWHITE);
+
+        BeginMode3D(this.player.camera);
+        if (this.player.show_debug) {
+            DrawGrid(100, 1.0f);
+        }
+        this.player.render(this);
+        this.chunks.render(this);
+        EndMode3D();
+
+        this.player.renderDebugHUD(this);
+        EndDrawing();
+    }
+
+    public void update(Application app) {
+        this.player.update(this);
+        this.chunks.update(this);
+    }
+}
+
+public class Main {
+    public static int32 main() {
+        Application app = new Application();
+        app.run();
+        
+        return 0;
+    }
+}

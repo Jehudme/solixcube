@@ -1,0 +1,243 @@
+package solixcube;
+import raylib.*;
+import solix.core.String;
+import solix.math.Math;
+
+public class Player implements Node {
+    Camera3D camera;
+    public bool show_debug = false;
+    public bool god_mode = false;
+    public int32 selected_block_id = (int32)BlockType::GRASS;
+    public float32 fly_speed = 14.0f;
+
+    public Player(Vector3 position) {
+        this.camera = new Camera3D();
+        this.camera.fovy = 45.0f;
+        this.camera.position = position;
+        this.camera.up = new Vector3(0.0f, 1.0f, 0.0f);
+        this.camera.target = new Vector3(0.0f, 0.0f, 10000.0f);
+        this.camera.projection = CameraProjection::CAMERA_PERSPECTIVE;
+    }
+
+    public Vector3 position() {
+        return this.camera.position;
+    }
+
+    public Vector3 lookDirection() {
+        float32 dx = this.camera.target.x - this.camera.position.x;
+        float32 dy = this.camera.target.y - this.camera.position.y;
+        float32 dz = this.camera.target.z - this.camera.position.z;
+        float32 len = (float32)Math::sqrt((float64)((dx * dx) + (dy * dy) + (dz * dz)));
+        if (len <= 0.000001f) {
+            return new Vector3(0.0f, 0.0f, 1.0f);
+        }
+        return new Vector3(dx / len, dy / len, dz / len);
+    }
+
+    public void renderGodHUD() {
+        if (!this.god_mode) {
+            return;
+        }
+
+        BlockInfo info = BlockAtlas::getInfoById(this.selected_block_id);
+        string block_name = info != null ? info.name : "unknown";
+        string enum_name = info != null ? ("" + new String(info.name).to_upper()) : "UNKNOWN";
+
+        DrawRectangle(8, 8, 430, 88, new Color((uint8)0, (uint8)0, (uint8)0, (uint8)175));
+        DrawText("GOD MODE (F9)", 16, 14, 16, Color::GOLD);
+        DrawText(
+            "Enum: BlockType::" + enum_name + " (" + this.selected_block_id + ")",
+            16, 34, 16, Color::RAYWHITE
+        );
+        DrawText("Name: " + block_name, 16, 54, 16, Color::GREEN);
+        DrawText(
+            "LMB: Break  RMB: Place  Wheel: Block  Space/Shift: Fly",
+            16, 74, 14, Color::LIGHTGRAY
+        );
+
+        int32 cx = GetScreenWidth() / 2;
+        int32 cy = GetScreenHeight() / 2;
+        DrawLine(cx - 8, cy, cx + 8, cy, Color::RAYWHITE);
+        DrawLine(cx, cy - 8, cx, cy + 8, Color::RAYWHITE);
+    }
+
+    public void renderDebugHUD(Application app) {
+        this.renderGodHUD();
+        if (!this.show_debug) {
+            return;
+        }
+
+        Vector3 pos = this.position();
+        Vector3 dir = this.lookDirection();
+        Vector3 chunk_coord = worldToChunkCoord(pos);
+        int32 bx = floorToInt(pos.x / BLOCK_SIZE.x);
+        int32 by = floorToInt(pos.y / BLOCK_SIZE.y);
+        int32 bz = floorToInt(pos.z / BLOCK_SIZE.z);
+        int32 cx = floorToInt(chunk_coord.x);
+        int32 cy = floorToInt(chunk_coord.y);
+        int32 cz = floorToInt(chunk_coord.z);
+
+        int32 fps = GetFPS();
+        int32 frame_ms = (int32)(GetFrameTime() * 1000.0f);
+
+        tuple<int32, int32, int32, int32, int32> stats = app.chunks.debugStats(pos);
+        int32 loaded_chunks = stats[0];
+        int32 rendered_chunks = stats[1];
+        int32 dirty_chunks = stats[2];
+        int32 total_faces = stats[3];
+        int32 total_blocks = stats[4];
+
+        tuple<Vector3, Block, float32, BlockFace, Vector3, Block, BlockFace> hit =
+            app.chunks.findBlock(pos, dir);
+
+        int32 top_y = this.god_mode ? 104 : 8;
+        int32 panel_height = hit != null ? 196 : 160;
+        DrawRectangle(8, top_y, 520, panel_height, new Color((uint8)0, (uint8)0, (uint8)0, (uint8)170));
+
+        int32 y = top_y + 8;
+        int32 step = 18;
+        int32 font_size = 16;
+
+        DrawText("SolixCube Debug (F3)", 16, y, font_size, Color::YELLOW);
+        y = y + step;
+
+        DrawText("FPS: " + fps + " (" + frame_ms + " ms)", 16, y, font_size, Color::RAYWHITE);
+        y = y + step;
+
+        DrawText(
+            "XYZ: " + pos.x + ", " + pos.y + ", " + pos.z,
+            16, y, font_size, Color::RAYWHITE
+        );
+        y = y + step;
+
+        DrawText(
+            "Block: (" + bx + ", " + by + ", " + bz + ")  Chunk: (" + cx + ", " + cy + ", " + cz + ")",
+            16, y, font_size, Color::RAYWHITE
+        );
+        y = y + step;
+
+        DrawText(
+            "Facing: (" + dir.x + ", " + dir.y + ", " + dir.z + ")",
+            16, y, font_size, Color::RAYWHITE
+        );
+        y = y + step;
+
+        DrawText(
+            "Chunks: loaded=" + loaded_chunks + " rendered=" + rendered_chunks + " dirty=" + dirty_chunks,
+            16, y, font_size, Color::SKYBLUE
+        );
+        y = y + step;
+
+        DrawText(
+            "Mesh: faces=" + total_faces + " blocks=" + total_blocks,
+            16, y, font_size, Color::SKYBLUE
+        );
+        y = y + step;
+
+        if (hit != null) {
+            Vector3 hit_pos = hit[0];
+            Block hit_block = hit[1];
+            float32 hit_dist = hit[2];
+            BlockFace hit_face = hit[3];
+            Vector3 neighbor_pos = hit[4];
+            Block neighbor_block = hit[5];
+            BlockFace neighbor_face = hit[6];
+
+            string hit_name = (hit_block != null && hit_block.info != null) ? hit_block.info.name : "unknown";
+            string neighbor_name = (neighbor_block != null && neighbor_block.info != null) ? neighbor_block.info.name : "air";
+
+            DrawText(
+                "Target: " + hit_name + " @ (" + floorToInt(hit_pos.x) + ", " + floorToInt(hit_pos.y) + ", " + floorToInt(hit_pos.z) + ") face=" + BlockAtlas::faceName(hit_face) + " dist=" + hit_dist,
+                16, y, font_size, Color::GREEN
+            );
+            y = y + step;
+
+            DrawText(
+                "Neighbor: " + neighbor_name + " @ (" + floorToInt(neighbor_pos.x) + ", " + floorToInt(neighbor_pos.y) + ", " + floorToInt(neighbor_pos.z) + ") face=" + BlockAtlas::faceName(neighbor_face),
+                16, y, font_size, Color::GREEN
+            );
+        } else {
+            DrawText("Target: none", 16, y, font_size, Color::GRAY);
+        }
+    }
+
+    public void render(Application app) {
+        if (!this.god_mode) {
+            return;
+        }
+        tuple<Vector3, Block, float32, BlockFace, Vector3, Block, BlockFace> hit =
+            app.chunks.findBlock(this.position(), this.lookDirection());
+        if (hit != null) {
+            Vector3 hit_pos = hit[0];
+            Vector3 wire_size = new Vector3(
+                BLOCK_SIZE.x + 0.01f,
+                BLOCK_SIZE.y + 0.01f,
+                BLOCK_SIZE.z + 0.01f
+            );
+            DrawCubeWiresV(hit_pos, wire_size, Color::YELLOW);
+        }
+    }
+
+    private void cycleSelectedBlock(int32 delta) {
+        int32 min_id = (int32)BlockType::DIRT;
+        int32 max_id = (int32)BlockType::GLASS;
+        int32 span = (max_id - min_id) + 1;
+        int32 offset = ((this.selected_block_id - min_id) + delta) % span;
+        if (offset < 0) {
+            offset = offset + span;
+        }
+        this.selected_block_id = min_id + offset;
+    }
+
+    public void update(Application app) {
+        if (IsKeyPressed((int32)KeyboardKey::KEY_F3)) {
+            this.show_debug = !this.show_debug;
+        }
+        if (IsKeyPressed((int32)KeyboardKey::KEY_F9)) {
+            this.god_mode = !this.god_mode;
+        }
+
+        UpdateCamera(this.camera, CameraMode::CAMERA_FIRST_PERSON);
+
+        if (!this.god_mode) {
+            return;
+        }
+
+        float32 dt = GetFrameTime();
+        float32 dy = 0.0f;
+        if (IsKeyDown((int32)KeyboardKey::KEY_SPACE)) {
+            dy = dy + (this.fly_speed * dt);
+        }
+        if (IsKeyDown((int32)KeyboardKey::KEY_LEFT_SHIFT)) {
+            dy = dy - (this.fly_speed * dt);
+        }
+        if (dy != 0.0f) {
+            this.camera.position.y = this.camera.position.y + dy;
+            this.camera.target.y = this.camera.target.y + dy;
+        }
+
+        float32 wheel = GetMouseWheelMove();
+        if (wheel > 0.0f) {
+            this.cycleSelectedBlock(1);
+        } else if (wheel < 0.0f) {
+            this.cycleSelectedBlock(-1);
+        }
+
+        bool break_pressed = IsMouseButtonPressed((int32)MouseButton::MOUSE_BUTTON_LEFT);
+        bool place_pressed = IsMouseButtonPressed((int32)MouseButton::MOUSE_BUTTON_RIGHT);
+        if (break_pressed || place_pressed) {
+            tuple<Vector3, Block, float32, BlockFace, Vector3, Block, BlockFace> hit =
+                app.chunks.findBlock(this.position(), this.lookDirection());
+            if (hit != null) {
+                if (break_pressed) {
+                    app.chunks.setBlock(hit[0], null);
+                } else {
+                    BlockInfo info = BlockAtlas::getInfoById(this.selected_block_id);
+                    if (info != null) {
+                        app.chunks.setBlock(hit[4], new Block(info.type));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,225 @@
+package solixcube;
+import raylib.*;
+import solix.collections.HashMap;
+
+const float32 ATLAS_WIDTH = 1152.0f;
+const float32 ATLAS_HEIGHT = 1280.0f;
+const float32 ATLAS_TILE_SIZE = 128.0f;
+const float32 ATLAS_UV_PAD = 0.0005f;
+
+public enum BlockType {
+    AIR,
+    DIRT,
+    GRASS,
+    STONE,
+    GREYSTONE,
+    COAL_ORE,
+    IRON_ORE,
+    DIAMOND_ORE,
+    EMERALD_ORE,
+    RUBY_ORE,
+    GRAVEL_DIRT,
+    GRAVEL_STONE,
+    SAND,
+    RED_SAND,
+    GREY_SAND,
+    SNOW,
+    SNOW_DIRT,
+    ICE,
+    WOOD,
+    RED_WOOD,
+    LOG,
+    BIRCH_LOG,
+    LEAVES,
+    ORANGE_LEAVES,
+    BRICK,
+    GREY_BRICK,
+    GLASS
+}
+public enum BlockFace { TOP, BOTTOM, LEFT, RIGHT, FRONT, BACK }
+
+class FaceUV {
+    public float32 u0;
+    public float32 v0;
+    public float32 u1;
+    public float32 v1;
+
+    public FaceUV(float32 tile_x, float32 tile_y) {
+        this.u0 = (tile_x / ATLAS_WIDTH) + ATLAS_UV_PAD;
+        this.v0 = (tile_y / ATLAS_HEIGHT) + ATLAS_UV_PAD;
+        this.u1 = ((tile_x + ATLAS_TILE_SIZE) / ATLAS_WIDTH) - ATLAS_UV_PAD;
+        this.v1 = ((tile_y + ATLAS_TILE_SIZE) / ATLAS_HEIGHT) - ATLAS_UV_PAD;
+    }
+}
+
+class BlockInfo {
+    public BlockType type;
+    public string name;
+    public bool is_solid;
+    public bool is_transparent;
+    public FaceUV[] face_uvs;
+
+    public BlockInfo(BlockType type, string name, bool is_solid, bool is_transparent, FaceUV[] face_uvs) {
+        this.type = type;
+        this.name = name;
+        this.is_solid = is_solid;
+        this.is_transparent = is_transparent;
+        this.face_uvs = face_uvs;
+    }
+
+    public FaceUV getFaceUV(BlockFace face) {
+        return this.face_uvs[(int32)face];
+    }
+}
+
+class BlockAtlas {
+    public static Texture2D texture = null;
+    public static Material chunk_material = null;
+    public static bool initialized = false;
+    public static HashMap<int32, BlockInfo> infos = null;
+    public static BlockInfo[] info_by_id = new BlockInfo[32];
+    public static bool[] opaque_by_id = new bool[32];
+
+    private static FaceUV[] makeUniformFaces(float32 tile_x, float32 tile_y) {
+        FaceUV uv = new FaceUV(tile_x, tile_y);
+        return [uv, uv, uv, uv, uv, uv];
+    }
+
+    private static FaceUV[] makeTopBottomSideFaces(
+        float32 top_x,
+        float32 top_y,
+        float32 bottom_x,
+        float32 bottom_y,
+        float32 side_x,
+        float32 side_y
+    ) {
+        FaceUV top_uv = new FaceUV(top_x, top_y);
+        FaceUV bottom_uv = new FaceUV(bottom_x, bottom_y);
+        FaceUV side_uv = new FaceUV(side_x, side_y);
+        return [top_uv, bottom_uv, side_uv, side_uv, side_uv, side_uv];
+    }
+
+    private static void register(BlockType type, string name, bool is_solid, bool is_transparent, FaceUV[] face_uvs) {
+        int32 id = (int32)type;
+        BlockInfo info = new BlockInfo(type, name, is_solid, is_transparent, face_uvs);
+        BlockAtlas::infos.put(id, info);
+        if (id >= 0 && id < BlockAtlas::info_by_id.length) {
+            BlockAtlas::info_by_id[id] = info;
+            BlockAtlas::opaque_by_id[id] = is_solid && !is_transparent;
+        }
+    }
+
+    public static string faceName(BlockFace face) {
+        if (face == BlockFace::TOP) { return "TOP"; }
+        if (face == BlockFace::BOTTOM) { return "BOTTOM"; }
+        if (face == BlockFace::LEFT) { return "LEFT"; }
+        if (face == BlockFace::RIGHT) { return "RIGHT"; }
+        if (face == BlockFace::FRONT) { return "FRONT"; }
+        return "BACK";
+    }
+
+    public static void init() {
+        if (BlockAtlas::initialized) {
+            return;
+        }
+        BlockAtlas::infos = new HashMap<int32, BlockInfo>();
+        BlockAtlas::texture = LoadTexture("resources/textures/spritesheet_tiles.png");
+        BlockAtlas::chunk_material = LoadMaterialDefault();
+        SetMaterialTexture(
+            BlockAtlas::chunk_material,
+            (int32)MaterialMapIndex::MATERIAL_MAP_ALBEDO,
+            BlockAtlas::texture
+        );
+        BlockAtlas::initialized = true;
+
+        BlockAtlas::register(BlockType::AIR, "air", false, true, BlockAtlas::makeUniformFaces(0.0f, 0.0f));
+        BlockAtlas::register(BlockType::DIRT, "dirt", true, false, BlockAtlas::makeUniformFaces(896.0f, 640.0f));
+        BlockAtlas::register(
+            BlockType::GRASS,
+            "grass",
+            true,
+            false,
+            BlockAtlas::makeTopBottomSideFaces(768.0f, 128.0f, 896.0f, 640.0f, 896.0f, 512.0f)
+        );
+        BlockAtlas::register(BlockType::STONE, "stone", true, false, BlockAtlas::makeUniformFaces(384.0f, 512.0f));
+        BlockAtlas::register(BlockType::GREYSTONE, "greystone", true, false, BlockAtlas::makeUniformFaces(640.0f, 896.0f));
+        BlockAtlas::register(BlockType::COAL_ORE, "coal_ore", true, false, BlockAtlas::makeUniformFaces(384.0f, 128.0f));
+        BlockAtlas::register(BlockType::IRON_ORE, "iron_ore", true, false, BlockAtlas::makeUniformFaces(384.0f, 384.0f));
+        BlockAtlas::register(BlockType::DIAMOND_ORE, "diamond_ore", true, false, BlockAtlas::makeUniformFaces(256.0f, 1152.0f));
+        BlockAtlas::register(BlockType::EMERALD_ORE, "emerald_ore", true, false, BlockAtlas::makeUniformFaces(512.0f, 128.0f));
+        BlockAtlas::register(BlockType::RUBY_ORE, "ruby_ore", true, false, BlockAtlas::makeUniformFaces(640.0f, 768.0f));
+        BlockAtlas::register(BlockType::GRAVEL_DIRT, "gravel_dirt", true, false, BlockAtlas::makeUniformFaces(768.0f, 0.0f));
+        BlockAtlas::register(BlockType::GRAVEL_STONE, "gravel_stone", true, false, BlockAtlas::makeUniformFaces(640.0f, 1152.0f));
+        BlockAtlas::register(BlockType::SAND, "sand", true, false, BlockAtlas::makeUniformFaces(384.0f, 768.0f));
+        BlockAtlas::register(BlockType::RED_SAND, "red_sand", true, false, BlockAtlas::makeUniformFaces(512.0f, 384.0f));
+        BlockAtlas::register(BlockType::GREY_SAND, "grey_sand", true, false, BlockAtlas::makeUniformFaces(640.0f, 1024.0f));
+        BlockAtlas::register(BlockType::SNOW, "snow", true, false, BlockAtlas::makeUniformFaces(384.0f, 640.0f));
+        BlockAtlas::register(
+            BlockType::SNOW_DIRT,
+            "snow_dirt",
+            true,
+            false,
+            BlockAtlas::makeTopBottomSideFaces(384.0f, 640.0f, 896.0f, 640.0f, 896.0f, 256.0f)
+        );
+        BlockAtlas::register(BlockType::ICE, "ice", true, true, BlockAtlas::makeUniformFaces(640.0f, 384.0f));
+        BlockAtlas::register(BlockType::WOOD, "wood", true, false, BlockAtlas::makeUniformFaces(0.0f, 128.0f));
+        BlockAtlas::register(BlockType::RED_WOOD, "red_wood", true, false, BlockAtlas::makeUniformFaces(0.0f, 0.0f));
+        BlockAtlas::register(
+            BlockType::LOG,
+            "log",
+            true,
+            false,
+            BlockAtlas::makeTopBottomSideFaces(0.0f, 1152.0f, 128.0f, 256.0f, 128.0f, 0.0f)
+        );
+        BlockAtlas::register(
+            BlockType::BIRCH_LOG,
+            "birch_log",
+            true,
+            false,
+            BlockAtlas::makeTopBottomSideFaces(0.0f, 896.0f, 128.0f, 256.0f, 0.0f, 1024.0f)
+        );
+        BlockAtlas::register(BlockType::LEAVES, "leaves", true, true, BlockAtlas::makeUniformFaces(640.0f, 128.0f));
+        BlockAtlas::register(BlockType::ORANGE_LEAVES, "orange_leaves", true, true, BlockAtlas::makeUniformFaces(640.0f, 0.0f));
+        BlockAtlas::register(BlockType::BRICK, "brick", true, false, BlockAtlas::makeUniformFaces(1024.0f, 384.0f));
+        BlockAtlas::register(BlockType::GREY_BRICK, "grey_brick", true, false, BlockAtlas::makeUniformFaces(512.0f, 256.0f));
+        BlockAtlas::register(BlockType::GLASS, "glass", true, true, BlockAtlas::makeUniformFaces(768.0f, 1152.0f));
+    }
+
+    public static BlockInfo getInfo(BlockType type) {
+        return BlockAtlas::getInfoById((int32)type);
+    }
+
+    public static BlockInfo getInfoById(int32 id) {
+        if (!BlockAtlas::initialized) {
+            BlockAtlas::init();
+        }
+        if (id >= 0 && id < BlockAtlas::info_by_id.length) {
+            return BlockAtlas::info_by_id[id];
+        }
+        return BlockAtlas::infos.get(id);
+    }
+}
+
+class Block {
+    public BlockType type;
+    public BlockInfo info;
+    public bool[] visible_faces = [true, true, true, true, true, true];
+
+    public Block() {
+        this.type = BlockType::GRASS;
+        this.info = BlockAtlas::getInfo(this.type);
+    }
+
+    public Block(BlockType type) {
+        this.type = type;
+        this.info = BlockAtlas::getInfo(type);
+    }
+
+    public bool isSolid() {
+        return this.info != null && this.info.is_solid;
+    }
+
+    public bool isOpaque() {
+        return this.info != null && this.info.is_solid && !this.info.is_transparent;
+    }
+}
