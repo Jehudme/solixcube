@@ -1133,38 +1133,45 @@ public class Chunks implements Node {
         float32 keep_distance = maxFloat(this.render_distance, this.update_distance);
         float32 keep_dist_sq = keep_distance * keep_distance;
 
-        List<Vector3> keys = this.chunks.keys();
         bool removed_any = false;
-        for (int32 idx = 0; idx < keys.size(); idx++) {
-            Vector3 key = keys.get(idx);
-            Chunk chunk = this.chunks.get(key);
+        for (int32 idx = 0; idx < this.cached_chunks.size(); idx++) {
+            Chunk chunk = this.cached_chunks.get(idx);
             if (distanceSquaredXZ(chunk.center(), player_pos) > keep_dist_sq) {
                 chunk.is_unloaded.store(true);
                 chunk.unload();
-                this.chunks.remove(key);
+                this.chunks.remove(chunk.chunk_coord);
                 removed_any = true;
             }
         }
 
         int32 rx = floorToInt(keep_distance / CHUNK_DIMENSION.x) + 1;
         int32 rz = floorToInt(keep_distance / CHUNK_DIMENSION.z) + 1;
+        int32 max_ring = rx > rz ? rx : rz;
         int32 base_cx = floorToInt(player_chunk.x);
         int32 base_cz = floorToInt(player_chunk.z);
 
         bool all_loaded = true;
         bool added_any = false;
+        int32 added_this_frame = 0;
+        int32 max_adds_per_frame = 4;
 
         Vector3 probe = new Vector3(0.0f, 0.0f, 0.0f);
-        while (true) {
-            float32 best_dist_sq = keep_dist_sq + 1.0f;
-            int32 best_cx = 0;
-            int32 best_cz = 0;
-            bool found = false;
+        for (int32 ring = 0; ring <= max_ring; ring++) {
+            int32 min_cx = base_cx - ring;
+            int32 max_cx = base_cx + ring;
+            int32 min_cz = base_cz - ring;
+            int32 max_cz = base_cz + ring;
 
-            for (int32 cz = base_cz - rz; cz <= base_cz + rz; cz++) {
+            for (int32 cz = min_cz; cz <= max_cz; cz++) {
                 probe.z = (float32)cz;
                 float32 center_z = cz * CHUNK_DIMENSION.z;
-                for (int32 cx = base_cx - rx; cx <= base_cx + rx; cx++) {
+                for (int32 cx = min_cx; cx <= max_cx; cx++) {
+                    if (ring > 0 && cx != min_cx && cx != max_cx && cz != min_cz && cz != max_cz) {
+                        continue;
+                    }
+                    if (cx < base_cx - rx || cx > base_cx + rx || cz < base_cz - rz || cz > base_cz + rz) {
+                        continue;
+                    }
                     probe.x = (float32)cx;
                     if (this.chunks.contains_key(probe)) {
                         continue;
@@ -1172,27 +1179,27 @@ public class Chunks implements Node {
                     float32 dx = (cx * CHUNK_DIMENSION.x) - player_pos.x;
                     float32 dz = center_z - player_pos.z;
                     float32 d2 = (dx * dx) + (dz * dz);
-                    if (d2 <= keep_dist_sq && (!found || d2 < best_dist_sq)) {
-                        best_dist_sq = d2;
-                        best_cx = cx;
-                        best_cz = cz;
-                        found = true;
+                    if (d2 > keep_dist_sq) {
+                        continue;
+                    }
+
+                    Vector3 coord = new Vector3((float32)cx, 0.0f, (float32)cz);
+                    Chunk created = new Chunk(coord);
+                    this.chunks.put(coord, created);
+                    this.enqueueChunkPrepare(created);
+                    added_any = true;
+                    added_this_frame += 1;
+
+                    if (added_this_frame >= max_adds_per_frame || (GetTime() - start_time) >= budget_seconds) {
+                        all_loaded = false;
+                        break;
                     }
                 }
+                if (!all_loaded) {
+                    break;
+                }
             }
-
-            if (!found) {
-                break;
-            }
-
-            Vector3 best_coord = new Vector3((float32)best_cx, 0.0f, (float32)best_cz);
-            Chunk created = new Chunk(best_coord);
-            this.chunks.put(best_coord, created);
-            this.enqueueChunkPrepare(created);
-            added_any = true;
-
-            if (this.has_streamed || (GetTime() - start_time) >= budget_seconds) {
-                all_loaded = false;
+            if (!all_loaded) {
                 break;
             }
         }
@@ -1271,8 +1278,10 @@ public class Chunks implements Node {
 
         float64 upload_start = GetTime();
         float64 upload_budget_seconds = 0.0025;
+        int32 uploads_this_frame = 0;
+        int32 max_uploads_per_frame = 2;
 
-        while (true) {
+        while (uploads_this_frame < max_uploads_per_frame) {
             Optional<PreparedChunkMesh> item = this.prepared_queue.try_recv();
             if (!item.is_present()) {
                 break;
@@ -1286,6 +1295,7 @@ public class Chunks implements Node {
             }
 
             target.applyPreparedMesh(prepared);
+            uploads_this_frame += 1;
             if (target.version.load() != prepared.version) {
                 target.markDirty();
                 this.enqueueChunkPrepare(target);
@@ -1297,14 +1307,21 @@ public class Chunks implements Node {
         }
 
         float32 update_dist_sq = this.update_distance * this.update_distance;
+        Chunk closest_dirty = null;
+        float32 closest_dirty_dist_sq = update_dist_sq + 1.0f;
         for (int32 idx = 0; idx < this.cached_chunks.size(); idx++) {
             Chunk chunk = this.cached_chunks.get(idx);
             if (!chunk.is_dirty || chunk.in_flight.load()) {
                 continue;
             }
-            if (distanceSquaredXZ(chunk.center(), player_pos) <= update_dist_sq) {
-                this.enqueueChunkPrepare(chunk);
+            float32 dist_sq = distanceSquaredXZ(chunk.center(), player_pos);
+            if (dist_sq <= update_dist_sq && dist_sq < closest_dirty_dist_sq) {
+                closest_dirty = chunk;
+                closest_dirty_dist_sq = dist_sq;
             }
+        }
+        if (closest_dirty != null) {
+            this.enqueueChunkPrepare(closest_dirty);
         }
     }
 }
