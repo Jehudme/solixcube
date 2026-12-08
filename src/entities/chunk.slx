@@ -844,14 +844,20 @@ public class Chunks implements Node {
 
     HashMap<Vector3, Chunk> chunks;
     List<Chunk> cached_chunks;
+    List<Chunk> pending_prepare;
+    List<float32> pending_prepare_dists;
+    List<PreparedChunkMesh> ready_meshes;
+    List<float32> ready_mesh_dists;
     ThreadPool worker_pool;
     Channel<PreparedChunkMesh> prepared_queue;
+    Atomic<int32> active_in_flight;
 
     public float32 render_distance = 100.0f;
     public float32 update_distance = 100.0f;
     public float32 raycast_max_distance = 16.0f;
 
     Vector3 last_stream_chunk;
+    Vector3 last_player_pos;
     bool has_streamed;
 
     public Chunks() {
@@ -861,9 +867,15 @@ public class Chunks implements Node {
             (Vector3 left, Vector3 right) => sameChunkCoord(left, right)
         );
         this.cached_chunks = new List<Chunk>();
+        this.pending_prepare = new List<Chunk>();
+        this.pending_prepare_dists = new List<float32>();
+        this.ready_meshes = new List<PreparedChunkMesh>();
+        this.ready_mesh_dists = new List<float32>();
         this.worker_pool = new ThreadPool();
         this.prepared_queue = new Channel<PreparedChunkMesh>();
+        this.active_in_flight = new Atomic<int32>(0);
         this.last_stream_chunk = new Vector3(0.0f, 0.0f, 0.0f);
+        this.last_player_pos = new Vector3(0.0f, 0.0f, 0.0f);
         this.has_streamed = false;
     }
 
@@ -885,6 +897,83 @@ public class Chunks implements Node {
         return this.prepared_queue.size();
     }
 
+    private int32 binarySearchInsertIndex(List<float32> dists, float32 dist_sq) {
+        int32 lo = 0;
+        int32 hi = dists.size();
+        int32 steps = 0;
+        while (lo < hi && steps < 8) {
+            int32 mid = (lo + hi) / 2;
+            // Descending order: farthest at index 0, closest at index size - 1
+            if (dists.get(mid) > dist_sq) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+            steps += 1;
+        }
+        return (lo + hi) / 2;
+    }
+
+    private void dispatchPendingToPool() {
+        if (this.worker_pool == null || this.worker_pool.is_shutdown()) {
+            return;
+        }
+        int32 max_in_flight = 4;
+        while (this.pending_prepare.size() > 0 && this.active_in_flight.load() < max_in_flight) {
+            int32 last_idx = this.pending_prepare.size() - 1;
+            Chunk chunk = this.pending_prepare.remove_at(last_idx);
+            this.pending_prepare_dists.remove_at(last_idx);
+
+            if (chunk == null || chunk.is_unloaded.load()) {
+                if (chunk != null) {
+                    chunk.in_flight.store(false);
+                }
+                continue;
+            }
+
+            Chunk left_c = this.get(new Vector3(chunk.chunk_coord.x - 1.0f, 0.0f, chunk.chunk_coord.z));
+            Chunk right_c = this.get(new Vector3(chunk.chunk_coord.x + 1.0f, 0.0f, chunk.chunk_coord.z));
+            Chunk back_c = this.get(new Vector3(chunk.chunk_coord.x, 0.0f, chunk.chunk_coord.z - 1.0f));
+            Chunk front_c = this.get(new Vector3(chunk.chunk_coord.x, 0.0f, chunk.chunk_coord.z + 1.0f));
+
+            uint8[] left_data = left_c != null ? left_c.block_types : null;
+            uint8[] right_data = right_c != null ? right_c.block_types : null;
+            uint8[] back_data = back_c != null ? back_c.block_types : null;
+            uint8[] front_data = front_c != null ? front_c.block_types : null;
+            int32 task_version = chunk.version.load();
+            Channel<PreparedChunkMesh> out_queue = this.prepared_queue;
+            Atomic<int32> in_flight_counter = this.active_in_flight;
+
+            in_flight_counter.fetch_add(1);
+            this.worker_pool.submit(() => {
+                if (chunk.is_unloaded.load()) {
+                    chunk.in_flight.store(false);
+                    in_flight_counter.fetch_sub(1);
+                    return;
+                }
+                chunk.ensureTerrainGenerated();
+                if (chunk.is_unloaded.load()) {
+                    chunk.in_flight.store(false);
+                    in_flight_counter.fetch_sub(1);
+                    return;
+                }
+                PreparedChunkMesh prepared = chunk.buildPreparedMesh(
+                    left_data,
+                    right_data,
+                    back_data,
+                    front_data,
+                    task_version
+                );
+                if (!chunk.is_unloaded.load() && !out_queue.is_closed()) {
+                    out_queue.send(prepared);
+                } else {
+                    chunk.in_flight.store(false);
+                }
+                in_flight_counter.fetch_sub(1);
+            });
+        }
+    }
+
     private void enqueueChunkPrepare(Chunk chunk) {
         if (chunk == null || chunk.is_unloaded.load()) {
             return;
@@ -896,41 +985,11 @@ public class Chunks implements Node {
             return;
         }
 
-        Chunk left_c = this.get(new Vector3(chunk.chunk_coord.x - 1.0f, 0.0f, chunk.chunk_coord.z));
-        Chunk right_c = this.get(new Vector3(chunk.chunk_coord.x + 1.0f, 0.0f, chunk.chunk_coord.z));
-        Chunk back_c = this.get(new Vector3(chunk.chunk_coord.x, 0.0f, chunk.chunk_coord.z - 1.0f));
-        Chunk front_c = this.get(new Vector3(chunk.chunk_coord.x, 0.0f, chunk.chunk_coord.z + 1.0f));
-
-        uint8[] left_data = left_c != null ? left_c.block_types : null;
-        uint8[] right_data = right_c != null ? right_c.block_types : null;
-        uint8[] back_data = back_c != null ? back_c.block_types : null;
-        uint8[] front_data = front_c != null ? front_c.block_types : null;
-        int32 task_version = chunk.version.load();
-        Channel<PreparedChunkMesh> out_queue = this.prepared_queue;
-
-        this.worker_pool.submit(() => {
-            if (chunk.is_unloaded.load()) {
-                chunk.in_flight.store(false);
-                return;
-            }
-            chunk.ensureTerrainGenerated();
-            if (chunk.is_unloaded.load()) {
-                chunk.in_flight.store(false);
-                return;
-            }
-            PreparedChunkMesh prepared = chunk.buildPreparedMesh(
-                left_data,
-                right_data,
-                back_data,
-                front_data,
-                task_version
-            );
-            if (!chunk.is_unloaded.load() && !out_queue.is_closed()) {
-                out_queue.send(prepared);
-            } else {
-                chunk.in_flight.store(false);
-            }
-        });
+        float32 dist_sq = distanceSquaredXZ(chunk.center(), this.last_player_pos);
+        int32 insert_idx = this.binarySearchInsertIndex(this.pending_prepare_dists, dist_sq);
+        this.pending_prepare.insert(insert_idx, chunk);
+        this.pending_prepare_dists.insert(insert_idx, dist_sq);
+        this.dispatchPendingToPool();
     }
 
     public void add(Vector3 chunk_position) {
@@ -1262,6 +1321,7 @@ public class Chunks implements Node {
 
     public void update(Application app) {
         Vector3 player_pos = app.player.position();
+        this.last_player_pos = player_pos;
         Vector3 player_chunk = worldToChunkCoord(player_pos);
 
         if (!this.has_streamed
@@ -1276,17 +1336,29 @@ public class Chunks implements Node {
             }
         }
 
-        float64 upload_start = GetTime();
-        float64 upload_budget_seconds = 0.0025;
-        int32 uploads_this_frame = 0;
-        int32 max_uploads_per_frame = 2;
-
-        while (uploads_this_frame < max_uploads_per_frame) {
+        while (true) {
             Optional<PreparedChunkMesh> item = this.prepared_queue.try_recv();
             if (!item.is_present()) {
                 break;
             }
             PreparedChunkMesh prepared = item.get();
+            float32 dist_sq = distanceSquaredXZ(prepared.chunk.center(), player_pos);
+            int32 insert_idx = this.binarySearchInsertIndex(this.ready_mesh_dists, dist_sq);
+            this.ready_meshes.insert(insert_idx, prepared);
+            this.ready_mesh_dists.insert(insert_idx, dist_sq);
+        }
+
+        this.dispatchPendingToPool();
+
+        float64 upload_start = GetTime();
+        float64 upload_budget_seconds = 0.0025;
+        int32 uploads_this_frame = 0;
+        int32 max_uploads_per_frame = 2;
+
+        while (uploads_this_frame < max_uploads_per_frame && this.ready_meshes.size() > 0) {
+            int32 last_idx = this.ready_meshes.size() - 1;
+            PreparedChunkMesh prepared = this.ready_meshes.remove_at(last_idx);
+            this.ready_mesh_dists.remove_at(last_idx);
             Chunk target = prepared.chunk;
             target.in_flight.store(false);
 
