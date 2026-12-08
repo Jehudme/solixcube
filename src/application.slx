@@ -18,6 +18,7 @@ class Application implements Node {
             this.update(this);
             this.render(this);
         }
+        this.chunks.shutdown();
     }
 
     public void render(Application app) {

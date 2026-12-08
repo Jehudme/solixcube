@@ -1,13 +1,54 @@
 package solixcube.tests;
 
-import solixcube.Main;
+import raylib.Vector3;
+import solixcube.Block;
+import solixcube.BlockType;
+import solixcube.Chunk;
+import solixcube.Chunks;
 
 public class TestRunner {
     public static int32 test() {
-        int32 exit_code = Main::main();
-        if (exit_code != 42) {
+        return TestRunner::test_chunk_threadpool_prepare_and_remove();
+    }
+
+    public static int32 test_chunk_threadpool_prepare_and_remove() {
+        Chunks chunks = new Chunks();
+        Vector3 c0 = new Vector3(0.0f, 0.0f, 0.0f);
+        Vector3 c1 = new Vector3(1.0f, 0.0f, 0.0f);
+
+        chunks.add(c0);
+        chunks.add(c1);
+
+        int32 waited = 0;
+        while (chunks.pendingPreparedCount() < 2 && waited < 500) {
+            Thread::sleep(10L);
+            waited = waited + 1;
+        }
+        if (chunks.pendingPreparedCount() < 2) {
+            chunks.shutdown();
             return 1;
         }
+
+        chunks.setBlock(new Vector3(1.0f, 10.0f, 1.0f), new Block(BlockType::STONE));
+        Block placed = chunks.getBlock(new Vector3(1.0f, 10.0f, 1.0f));
+        if (placed == null || placed.type != BlockType::STONE) {
+            chunks.shutdown();
+            return 2;
+        }
+
+        chunks.remove(c1);
+        if (chunks.contains(c1)) {
+            chunks.shutdown();
+            return 3;
+        }
+
+        Chunk remaining = chunks.get(c0);
+        if (remaining == null) {
+            chunks.shutdown();
+            return 4;
+        }
+
+        chunks.shutdown();
         return 0;
     }
 }

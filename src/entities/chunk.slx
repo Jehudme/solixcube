@@ -2,6 +2,9 @@ package solixcube;
 import raylib.*;
 import solix.collections.List;
 import solix.collections.HashMap;
+import solix.core.Optional;
+import solix.sync.Channel;
+import solix.sync.ThreadPool;
 
 const int32 CHUNK_WIDTH = 16;
 const int32 CHUNK_HEIGHT = 128;
@@ -251,6 +254,34 @@ class TerrainGenerator {
     }
 }
 
+class PreparedChunkMesh {
+    public Chunk chunk;
+    public Vector3 chunk_coord;
+    public int32 version;
+    public int32 quad_count;
+    public float32[] verts;
+    public float32[] uvs;
+    public uint8[] cols;
+
+    public PreparedChunkMesh(
+        Chunk chunk,
+        Vector3 chunk_coord,
+        int32 version,
+        int32 quad_count,
+        float32[] verts,
+        float32[] uvs,
+        uint8[] cols
+    ) {
+        this.chunk = chunk;
+        this.chunk_coord = chunk_coord;
+        this.version = version;
+        this.quad_count = quad_count;
+        this.verts = verts;
+        this.uvs = uvs;
+        this.cols = cols;
+    }
+}
+
 class Chunk implements Node {
     uint8[] block_types;
     Mesh gpu_mesh;
@@ -260,6 +291,10 @@ class Chunk implements Node {
     int32 active_count;
     int32 max_by;
     bool is_dirty;
+    Mutex<bool> terrain_lock;
+    public Atomic<bool> is_unloaded;
+    public Atomic<int32> version;
+    public Atomic<bool> in_flight;
 
     public Chunk(Vector3 chunk_position) {
         this.chunk_coord = new Vector3(
@@ -278,7 +313,19 @@ class Chunk implements Node {
         this.active_count = 0;
         this.max_by = 0;
         this.is_dirty = true;
-        TerrainGenerator::generate(this, this.position);
+        this.terrain_lock = new Mutex<bool>(false);
+        this.is_unloaded = new Atomic<bool>(false);
+        this.version = new Atomic<int32>(1);
+        this.in_flight = new Atomic<bool>(false);
+    }
+
+    public void ensureTerrainGenerated() {
+        WriteLock<bool> guard = this.terrain_lock.write_lock();
+        if (!guard.get()) {
+            TerrainGenerator::generate(this, this.position);
+            guard.set(true);
+        }
+        guard.unlock();
     }
 
     public uint8[] ensureStorage() {
@@ -350,6 +397,7 @@ class Chunk implements Node {
     }
 
     public void setBlock(Vector3 local_pos, Block block) {
+        this.ensureTerrainGenerated();
         uint8 next_id = (uint8)0;
         if (block != null) {
             next_id = (uint8)block.type;
@@ -373,6 +421,7 @@ class Chunk implements Node {
             this.max_by = by;
         }
         this.is_dirty = true;
+        this.version.fetch_add(1);
     }
 
     public void setBlockRaw(int32 bx, int32 by, int32 bz, BlockType type) {
@@ -409,6 +458,7 @@ class Chunk implements Node {
 
     public void markDirty() {
         this.is_dirty = true;
+        this.version.fetch_add(1);
     }
 
     private bool isFaceVisible(Application app, int32 nx, int32 ny, int32 nz, uint8 self_id) {
@@ -452,7 +502,10 @@ class Chunk implements Node {
         return neighbor_id != self_id;
     }
 
-    private int32 pushQuadToScratch(
+    private int32 pushQuadToBuffers(
+        float32[] verts,
+        float32[] uvs,
+        uint8[] cols,
         int32 quad_idx,
         float32 x0, float32 y0, float32 z0,
         float32 x1, float32 y1, float32 z1,
@@ -464,9 +517,6 @@ class Chunk implements Node {
         if (quad_idx >= Chunks::MAX_SCRATCH_QUADS) {
             return quad_idx;
         }
-        float32[] verts = Chunks::scratch_verts;
-        float32[] uvs = Chunks::scratch_uvs;
-        uint8[] cols = Chunks::scratch_cols;
 
         int32 vo = quad_idx * 12;
         verts[vo] = x0;     verts[vo + 1] = y0;  verts[vo + 2] = z0;
@@ -500,14 +550,20 @@ class Chunk implements Node {
         return neighbor_id != self_id;
     }
 
-    public void rebuildMesh(Application app) {
-        this.unload();
+    public PreparedChunkMesh buildPreparedMesh(
+        uint8[] left_data,
+        uint8[] right_data,
+        uint8[] back_data,
+        uint8[] front_data,
+        int32 task_version
+    ) {
         if (this.active_count == 0 || this.block_types == null) {
-            this.is_dirty = false;
-            return;
+            return new PreparedChunkMesh(this, this.chunk_coord, task_version, 0, null, null, null);
         }
 
-        Chunks::ensureScratchBuffers();
+        float32[] verts = new float32[Chunks::MAX_SCRATCH_QUADS * 12];
+        float32[] uvs = new float32[Chunks::MAX_SCRATCH_QUADS * 8];
+        uint8[] cols = new uint8[Chunks::MAX_SCRATCH_QUADS * 16];
         uint8[] data = this.block_types;
         int32 quad_count = 0;
         float32 ox = this.position.x;
@@ -517,16 +573,6 @@ class Chunk implements Node {
         if (y_limit >= CHUNK_HEIGHT) {
             y_limit = CHUNK_HEIGHT - 1;
         }
-
-        Chunk left_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x - 1.0f, 0.0f, this.chunk_coord.z)) : null;
-        Chunk right_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x + 1.0f, 0.0f, this.chunk_coord.z)) : null;
-        Chunk back_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x, 0.0f, this.chunk_coord.z - 1.0f)) : null;
-        Chunk front_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x, 0.0f, this.chunk_coord.z + 1.0f)) : null;
-
-        uint8[] left_data = left_c != null ? left_c.block_types : null;
-        uint8[] right_data = right_c != null ? right_c.block_types : null;
-        uint8[] back_data = back_c != null ? back_c.block_types : null;
-        uint8[] front_data = front_c != null ? front_c.block_types : null;
 
         int32 origin_wx = floorToInt(ox);
         int32 origin_wz = floorToInt(oz);
@@ -582,7 +628,8 @@ class Chunk implements Node {
 
                     bool show_top = by == CHUNK_HEIGHT - 1 || this.isNeighborTransparentOrDiff(data[idx + CHUNK_WIDTH], block_id);
                     if (show_top) {
-                        quad_count = this.pushQuadToScratch(
+                        quad_count = this.pushQuadToBuffers(
+                            verts, uvs, cols,
                             quad_count,
                             x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0,
                             block_info.getFaceUV(BlockFace::TOP),
@@ -592,7 +639,8 @@ class Chunk implements Node {
 
                     bool show_bottom = by == 0 || this.isNeighborTransparentOrDiff(data[idx - CHUNK_WIDTH], block_id);
                     if (show_bottom) {
-                        quad_count = this.pushQuadToScratch(
+                        quad_count = this.pushQuadToBuffers(
+                            verts, uvs, cols,
                             quad_count,
                             x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1,
                             block_info.getFaceUV(BlockFace::BOTTOM),
@@ -609,7 +657,8 @@ class Chunk implements Node {
                         show_left = by > left_surf[bz];
                     }
                     if (show_left) {
-                        quad_count = this.pushQuadToScratch(
+                        quad_count = this.pushQuadToBuffers(
+                            verts, uvs, cols,
                             quad_count,
                             x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0,
                             block_info.getFaceUV(BlockFace::LEFT),
@@ -626,7 +675,8 @@ class Chunk implements Node {
                         show_right = by > right_surf[bz];
                     }
                     if (show_right) {
-                        quad_count = this.pushQuadToScratch(
+                        quad_count = this.pushQuadToBuffers(
+                            verts, uvs, cols,
                             quad_count,
                             x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1,
                             block_info.getFaceUV(BlockFace::RIGHT),
@@ -643,7 +693,8 @@ class Chunk implements Node {
                         show_front = by > front_surf[bx];
                     }
                     if (show_front) {
-                        quad_count = this.pushQuadToScratch(
+                        quad_count = this.pushQuadToBuffers(
+                            verts, uvs, cols,
                             quad_count,
                             x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1,
                             block_info.getFaceUV(BlockFace::FRONT),
@@ -660,7 +711,8 @@ class Chunk implements Node {
                         show_back = by > back_surf[bx];
                     }
                     if (show_back) {
-                        quad_count = this.pushQuadToScratch(
+                        quad_count = this.pushQuadToBuffers(
+                            verts, uvs, cols,
                             quad_count,
                             x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0,
                             block_info.getFaceUV(BlockFace::BACK),
@@ -671,22 +723,58 @@ class Chunk implements Node {
             }
         }
 
-        this.face_count = quad_count;
-        if (quad_count > 0) {
+        return new PreparedChunkMesh(
+            this,
+            this.chunk_coord,
+            task_version,
+            quad_count,
+            verts,
+            uvs,
+            cols
+        );
+    }
+
+    public void applyPreparedMesh(PreparedChunkMesh prepared) {
+        this.unload();
+        this.face_count = prepared.quad_count;
+        if (prepared.quad_count > 0) {
             Mesh mesh = new Mesh();
             UploadMeshQuads(
                 mesh,
-                Chunks::scratch_verts,
-                Chunks::scratch_uvs,
-                Chunks::scratch_cols,
-                quad_count * 4
+                prepared.verts,
+                prepared.uvs,
+                prepared.cols,
+                prepared.quad_count * 4
             );
             this.gpu_mesh = mesh;
         }
         this.is_dirty = false;
     }
 
+    public void rebuildMesh(Application app) {
+        this.ensureTerrainGenerated();
+        Chunk left_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x - 1.0f, 0.0f, this.chunk_coord.z)) : null;
+        Chunk right_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x + 1.0f, 0.0f, this.chunk_coord.z)) : null;
+        Chunk back_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x, 0.0f, this.chunk_coord.z - 1.0f)) : null;
+        Chunk front_c = app != null ? app.chunks.get(new Vector3(this.chunk_coord.x, 0.0f, this.chunk_coord.z + 1.0f)) : null;
+
+        uint8[] left_data = left_c != null ? left_c.block_types : null;
+        uint8[] right_data = right_c != null ? right_c.block_types : null;
+        uint8[] back_data = back_c != null ? back_c.block_types : null;
+        uint8[] front_data = front_c != null ? front_c.block_types : null;
+
+        PreparedChunkMesh prepared = this.buildPreparedMesh(
+            left_data,
+            right_data,
+            back_data,
+            front_data,
+            this.version.load()
+        );
+        this.applyPreparedMesh(prepared);
+    }
+
     public Block getBlock(Vector3 local_pos) {
+        this.ensureTerrainGenerated();
         if (!this.contains(local_pos) || this.block_types == null) {
             return null;
         }
@@ -756,6 +844,8 @@ public class Chunks implements Node {
 
     HashMap<Vector3, Chunk> chunks;
     List<Chunk> cached_chunks;
+    ThreadPool worker_pool;
+    Channel<PreparedChunkMesh> prepared_queue;
 
     public float32 render_distance = 100.0f;
     public float32 update_distance = 100.0f;
@@ -771,8 +861,76 @@ public class Chunks implements Node {
             (Vector3 left, Vector3 right) => sameChunkCoord(left, right)
         );
         this.cached_chunks = new List<Chunk>();
+        this.worker_pool = new ThreadPool();
+        this.prepared_queue = new Channel<PreparedChunkMesh>();
         this.last_stream_chunk = new Vector3(0.0f, 0.0f, 0.0f);
         this.has_streamed = false;
+    }
+
+    ~Chunks() {
+        this.shutdown();
+    }
+
+    public void shutdown() {
+        if (this.worker_pool != null && !this.worker_pool.is_shutdown()) {
+            this.worker_pool.shutdown();
+            this.worker_pool.await_termination();
+        }
+        if (this.prepared_queue != null && !this.prepared_queue.is_closed()) {
+            this.prepared_queue.close();
+        }
+    }
+
+    public int32 pendingPreparedCount() {
+        return this.prepared_queue.size();
+    }
+
+    private void enqueueChunkPrepare(Chunk chunk) {
+        if (chunk == null || chunk.is_unloaded.load()) {
+            return;
+        }
+        if (this.worker_pool == null || this.worker_pool.is_shutdown()) {
+            return;
+        }
+        if (!chunk.in_flight.compare_exchange(false, true)) {
+            return;
+        }
+
+        Chunk left_c = this.get(new Vector3(chunk.chunk_coord.x - 1.0f, 0.0f, chunk.chunk_coord.z));
+        Chunk right_c = this.get(new Vector3(chunk.chunk_coord.x + 1.0f, 0.0f, chunk.chunk_coord.z));
+        Chunk back_c = this.get(new Vector3(chunk.chunk_coord.x, 0.0f, chunk.chunk_coord.z - 1.0f));
+        Chunk front_c = this.get(new Vector3(chunk.chunk_coord.x, 0.0f, chunk.chunk_coord.z + 1.0f));
+
+        uint8[] left_data = left_c != null ? left_c.block_types : null;
+        uint8[] right_data = right_c != null ? right_c.block_types : null;
+        uint8[] back_data = back_c != null ? back_c.block_types : null;
+        uint8[] front_data = front_c != null ? front_c.block_types : null;
+        int32 task_version = chunk.version.load();
+        Channel<PreparedChunkMesh> out_queue = this.prepared_queue;
+
+        this.worker_pool.submit(() => {
+            if (chunk.is_unloaded.load()) {
+                chunk.in_flight.store(false);
+                return;
+            }
+            chunk.ensureTerrainGenerated();
+            if (chunk.is_unloaded.load()) {
+                chunk.in_flight.store(false);
+                return;
+            }
+            PreparedChunkMesh prepared = chunk.buildPreparedMesh(
+                left_data,
+                right_data,
+                back_data,
+                front_data,
+                task_version
+            );
+            if (!chunk.is_unloaded.load() && !out_queue.is_closed()) {
+                out_queue.send(prepared);
+            } else {
+                chunk.in_flight.store(false);
+            }
+        });
     }
 
     public void add(Vector3 chunk_position) {
@@ -783,6 +941,7 @@ public class Chunks implements Node {
         Chunk chunk = new Chunk(key);
         this.chunks.put(key, chunk);
         this.cached_chunks.add(chunk);
+        this.enqueueChunkPrepare(chunk);
     }
 
     public bool contains(Vector3 chunk_position) {
@@ -806,6 +965,7 @@ public class Chunks implements Node {
         assert(this.chunks.contains_key(key));
         Chunk removed = this.chunks.remove(key);
         if (removed != null) {
+            removed.is_unloaded.store(true);
             removed.unload();
         }
         this.cached_chunks = this.chunks.values();
@@ -818,23 +978,36 @@ public class Chunks implements Node {
         }
         Chunk chunk = this.get(chunk_coord);
         chunk.setBlockAt(world_position, block);
+        this.enqueueChunkPrepare(chunk);
 
         Vector3 local_pos = chunk.toLocal(world_position);
         int32 bx = floorToInt(local_pos.x / BLOCK_SIZE.x);
         int32 bz = floorToInt(local_pos.z / BLOCK_SIZE.z);
         if (bx == 0) {
             Chunk adj = this.get(new Vector3(chunk_coord.x - 1.0f, 0.0f, chunk_coord.z));
-            if (adj != null) { adj.markDirty(); }
+            if (adj != null) {
+                adj.markDirty();
+                this.enqueueChunkPrepare(adj);
+            }
         } else if (bx == CHUNK_WIDTH - 1) {
             Chunk adj = this.get(new Vector3(chunk_coord.x + 1.0f, 0.0f, chunk_coord.z));
-            if (adj != null) { adj.markDirty(); }
+            if (adj != null) {
+                adj.markDirty();
+                this.enqueueChunkPrepare(adj);
+            }
         }
         if (bz == 0) {
             Chunk adj = this.get(new Vector3(chunk_coord.x, 0.0f, chunk_coord.z - 1.0f));
-            if (adj != null) { adj.markDirty(); }
+            if (adj != null) {
+                adj.markDirty();
+                this.enqueueChunkPrepare(adj);
+            }
         } else if (bz == CHUNK_DEPTH - 1) {
             Chunk adj = this.get(new Vector3(chunk_coord.x, 0.0f, chunk_coord.z + 1.0f));
-            if (adj != null) { adj.markDirty(); }
+            if (adj != null) {
+                adj.markDirty();
+                this.enqueueChunkPrepare(adj);
+            }
         }
     }
 
@@ -966,6 +1139,7 @@ public class Chunks implements Node {
             Vector3 key = keys.get(idx);
             Chunk chunk = this.chunks.get(key);
             if (distanceSquaredXZ(chunk.center(), player_pos) > keep_dist_sq) {
+                chunk.is_unloaded.store(true);
                 chunk.unload();
                 this.chunks.remove(key);
                 removed_any = true;
@@ -1012,7 +1186,9 @@ public class Chunks implements Node {
             }
 
             Vector3 best_coord = new Vector3((float32)best_cx, 0.0f, (float32)best_cz);
-            this.chunks.put(best_coord, new Chunk(best_coord));
+            Chunk created = new Chunk(best_coord);
+            this.chunks.put(best_coord, created);
+            this.enqueueChunkPrepare(created);
             added_any = true;
 
             if (this.has_streamed || (GetTime() - start_time) >= budget_seconds) {
@@ -1093,34 +1269,41 @@ public class Chunks implements Node {
             }
         }
 
-        float64 remesh_start = GetTime();
-        float64 remesh_budget_seconds = 0.0025;
-        float32 update_dist_sq = this.update_distance * this.update_distance;
+        float64 upload_start = GetTime();
+        float64 upload_budget_seconds = 0.0025;
 
         while (true) {
-            Chunk best_chunk = null;
-            float32 best_dist_sq = update_dist_sq + 1.0f;
-
-            for (int32 idx = 0; idx < this.cached_chunks.size(); idx++) {
-                Chunk chunk = this.cached_chunks.get(idx);
-                if (!chunk.is_dirty) {
-                    continue;
-                }
-                float32 d2 = distanceSquaredXZ(chunk.center(), player_pos);
-                if (d2 <= update_dist_sq && (best_chunk == null || d2 < best_dist_sq)) {
-                    best_chunk = chunk;
-                    best_dist_sq = d2;
-                }
-            }
-
-            if (best_chunk == null) {
+            Optional<PreparedChunkMesh> item = this.prepared_queue.try_recv();
+            if (!item.is_present()) {
                 break;
             }
+            PreparedChunkMesh prepared = item.get();
+            Chunk target = prepared.chunk;
+            target.in_flight.store(false);
 
-            best_chunk.update(app);
+            if (target.is_unloaded.load() || this.get(prepared.chunk_coord) != target) {
+                continue;
+            }
 
-            if (this.has_streamed || (GetTime() - remesh_start) >= remesh_budget_seconds) {
+            target.applyPreparedMesh(prepared);
+            if (target.version.load() != prepared.version) {
+                target.markDirty();
+                this.enqueueChunkPrepare(target);
+            }
+
+            if ((GetTime() - upload_start) >= upload_budget_seconds) {
                 break;
+            }
+        }
+
+        float32 update_dist_sq = this.update_distance * this.update_distance;
+        for (int32 idx = 0; idx < this.cached_chunks.size(); idx++) {
+            Chunk chunk = this.cached_chunks.get(idx);
+            if (!chunk.is_dirty || chunk.in_flight.load()) {
+                continue;
+            }
+            if (distanceSquaredXZ(chunk.center(), player_pos) <= update_dist_sq) {
+                this.enqueueChunkPrepare(chunk);
             }
         }
     }
