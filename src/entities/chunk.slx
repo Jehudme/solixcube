@@ -855,8 +855,8 @@ public class Chunks implements Node {
     Channel<PreparedChunkMesh> prepared_queue;
     Atomic<int32> active_in_flight;
 
-    public float32 render_distance = 100.0f;
-    public float32 update_distance = 100.0f;
+    public float32 render_distance = 200.0f;
+    public float32 update_distance = 200.0f;
     public float32 raycast_max_distance = 16.0f;
 
     Vector3 last_stream_chunk;
