@@ -295,6 +295,7 @@ class Chunk implements Node {
     public Atomic<bool> is_unloaded;
     public Atomic<int32> version;
     public Atomic<bool> in_flight;
+    public Atomic<bool> terrain_just_generated;
 
     public Chunk(Vector3 chunk_position) {
         this.chunk_coord = new Vector3(
@@ -317,6 +318,7 @@ class Chunk implements Node {
         this.is_unloaded = new Atomic<bool>(false);
         this.version = new Atomic<int32>(1);
         this.in_flight = new Atomic<bool>(false);
+        this.terrain_just_generated = new Atomic<bool>(false);
     }
 
     public void ensureTerrainGenerated() {
@@ -324,6 +326,7 @@ class Chunk implements Node {
         if (!guard.get()) {
             TerrainGenerator::generate(this, this.position);
             guard.set(true);
+            this.terrain_just_generated.store(true);
         }
         guard.unlock();
     }
@@ -859,6 +862,7 @@ public class Chunks implements Node {
     Vector3 last_stream_chunk;
     Vector3 last_player_pos;
     bool has_streamed;
+    int32 stream_ring;
 
     public Chunks() {
         this.chunks = new HashMap<Vector3, Chunk>(
@@ -877,6 +881,7 @@ public class Chunks implements Node {
         this.last_stream_chunk = new Vector3(0.0f, 0.0f, 0.0f);
         this.last_player_pos = new Vector3(0.0f, 0.0f, 0.0f);
         this.has_streamed = false;
+        this.stream_ring = 0;
     }
 
     ~Chunks() {
@@ -1186,20 +1191,34 @@ public class Chunks implements Node {
         return null;
     }
 
+    private void markChunkDirtyAt(Vector3 coord) {
+        Chunk neighbor = this.get(coord);
+        if (neighbor != null && !neighbor.is_unloaded.load()) {
+            neighbor.markDirty();
+        }
+    }
+
     private bool streamChunksAround(Vector3 player_pos, Vector3 player_chunk) {
         float64 start_time = GetTime();
         float64 budget_seconds = 0.0025;
         float32 keep_distance = maxFloat(this.render_distance, this.update_distance);
         float32 keep_dist_sq = keep_distance * keep_distance;
 
-        bool removed_any = false;
-        for (int32 idx = 0; idx < this.cached_chunks.size(); idx++) {
-            Chunk chunk = this.cached_chunks.get(idx);
-            if (distanceSquaredXZ(chunk.center(), player_pos) > keep_dist_sq) {
-                chunk.is_unloaded.store(true);
-                chunk.unload();
-                this.chunks.remove(chunk.chunk_coord);
-                removed_any = true;
+        if (this.stream_ring == 0) {
+            int32 idx = this.cached_chunks.size() - 1;
+            while (idx >= 0) {
+                Chunk chunk = this.cached_chunks.get(idx);
+                if (distanceSquaredXZ(chunk.center(), player_pos) > keep_dist_sq) {
+                    chunk.is_unloaded.store(true);
+                    chunk.unload();
+                    this.chunks.remove(chunk.chunk_coord);
+                    int32 last_idx = this.cached_chunks.size() - 1;
+                    if (idx != last_idx) {
+                        this.cached_chunks.set(idx, this.cached_chunks.get(last_idx));
+                    }
+                    this.cached_chunks.remove_at(last_idx);
+                }
+                idx -= 1;
             }
         }
 
@@ -1210,12 +1229,11 @@ public class Chunks implements Node {
         int32 base_cz = floorToInt(player_chunk.z);
 
         bool all_loaded = true;
-        bool added_any = false;
         int32 added_this_frame = 0;
-        int32 max_adds_per_frame = 4;
+        int32 max_adds_per_frame = 6;
 
         Vector3 probe = new Vector3(0.0f, 0.0f, 0.0f);
-        for (int32 ring = 0; ring <= max_ring; ring++) {
+        for (int32 ring = this.stream_ring; ring <= max_ring; ring++) {
             int32 min_cx = base_cx - ring;
             int32 max_cx = base_cx + ring;
             int32 min_cz = base_cz - ring;
@@ -1245,11 +1263,12 @@ public class Chunks implements Node {
                     Vector3 coord = new Vector3((float32)cx, 0.0f, (float32)cz);
                     Chunk created = new Chunk(coord);
                     this.chunks.put(coord, created);
+                    this.cached_chunks.add(created);
                     this.enqueueChunkPrepare(created);
-                    added_any = true;
                     added_this_frame += 1;
 
                     if (added_this_frame >= max_adds_per_frame || (GetTime() - start_time) >= budget_seconds) {
+                        this.stream_ring = ring;
                         all_loaded = false;
                         break;
                     }
@@ -1263,8 +1282,8 @@ public class Chunks implements Node {
             }
         }
 
-        if (removed_any || added_any) {
-            this.cached_chunks = this.chunks.values();
+        if (all_loaded) {
+            this.stream_ring = 0;
         }
         return all_loaded;
     }
@@ -1324,16 +1343,13 @@ public class Chunks implements Node {
         this.last_player_pos = player_pos;
         Vector3 player_chunk = worldToChunkCoord(player_pos);
 
-        if (!this.has_streamed
-            || !sameChunkCoord(player_chunk, this.last_stream_chunk))
-        {
-            bool done = this.streamChunksAround(player_pos, player_chunk);
-            if (done) {
-                this.last_stream_chunk = player_chunk;
-                this.has_streamed = true;
-            } else {
-                this.has_streamed = false;
-            }
+        if (!sameChunkCoord(player_chunk, this.last_stream_chunk)) {
+            this.stream_ring = 0;
+            this.has_streamed = false;
+            this.last_stream_chunk = player_chunk;
+        }
+        if (!this.has_streamed) {
+            this.has_streamed = this.streamChunksAround(player_pos, player_chunk);
         }
 
         while (true) {
@@ -1351,9 +1367,9 @@ public class Chunks implements Node {
         this.dispatchPendingToPool();
 
         float64 upload_start = GetTime();
-        float64 upload_budget_seconds = 0.0025;
+        float64 upload_budget_seconds = 0.003;
         int32 uploads_this_frame = 0;
-        int32 max_uploads_per_frame = 2;
+        int32 max_uploads_per_frame = 6;
 
         while (uploads_this_frame < max_uploads_per_frame && this.ready_meshes.size() > 0) {
             int32 last_idx = this.ready_meshes.size() - 1;
@@ -1368,6 +1384,12 @@ public class Chunks implements Node {
 
             target.applyPreparedMesh(prepared);
             uploads_this_frame += 1;
+            if (target.terrain_just_generated.compare_exchange(true, false)) {
+                this.markChunkDirtyAt(new Vector3(prepared.chunk_coord.x - 1.0f, 0.0f, prepared.chunk_coord.z));
+                this.markChunkDirtyAt(new Vector3(prepared.chunk_coord.x + 1.0f, 0.0f, prepared.chunk_coord.z));
+                this.markChunkDirtyAt(new Vector3(prepared.chunk_coord.x, 0.0f, prepared.chunk_coord.z - 1.0f));
+                this.markChunkDirtyAt(new Vector3(prepared.chunk_coord.x, 0.0f, prepared.chunk_coord.z + 1.0f));
+            }
             if (target.version.load() != prepared.version) {
                 target.markDirty();
                 this.enqueueChunkPrepare(target);
