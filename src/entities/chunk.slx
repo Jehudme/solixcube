@@ -1206,7 +1206,7 @@ public class Chunks implements Node {
 
     private bool streamChunksAround(Vector3 player_pos, Vector3 player_chunk) {
         float64 start_time = GetTime();
-        float64 budget_seconds = 0.0025;
+        float64 budget_seconds = 0.0015;
         float32 keep_distance = maxFloat(this.render_distance, this.update_distance);
         float32 keep_dist_sq = keep_distance * keep_distance;
 
@@ -1236,7 +1236,7 @@ public class Chunks implements Node {
 
         bool all_loaded = true;
         int32 added_this_frame = 0;
-        int32 max_adds_per_frame = 6;
+        int32 max_adds_per_frame = 4;
 
         Vector3 probe = new Vector3(0.0f, 0.0f, 0.0f);
         for (int32 ring = this.stream_ring; ring <= max_ring; ring++) {
@@ -1345,6 +1345,8 @@ public class Chunks implements Node {
     }
 
     public void update(Application app) {
+        float64 update_start = GetTime();
+        float64 frame_update_budget = 0.004;
         Vector3 player_pos = app.player.position();
         this.last_player_pos = player_pos;
         Vector3 player_chunk = worldToChunkCoord(player_pos);
@@ -1373,11 +1375,13 @@ public class Chunks implements Node {
         this.dispatchPendingToPool();
 
         float64 upload_start = GetTime();
-        float64 upload_budget_seconds = 0.003;
+        float64 upload_budget_seconds = 0.002;
         int32 uploads_this_frame = 0;
-        int32 max_uploads_per_frame = 6;
+        int32 max_uploads_per_frame = 3;
 
-        while (uploads_this_frame < max_uploads_per_frame && this.ready_meshes.size() > 0) {
+        while (uploads_this_frame < max_uploads_per_frame
+            && this.ready_meshes.size() > 0
+            && (GetTime() - update_start) < frame_update_budget) {
             int32 last_idx = this.ready_meshes.size() - 1;
             PreparedChunkMesh prepared = this.ready_meshes.remove_at(last_idx);
             this.ready_mesh_dists.remove_at(last_idx);
