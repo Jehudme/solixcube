@@ -6,7 +6,7 @@ class Application implements Node {
     Chunks chunks;
 
     public void run() {
-        InitWindow(800, 600, "SolixCube");
+        InitWindow(1280, 720, "SolixCube");
         SetTargetFPS(0);
         BlockAtlas::init();
         this.player = new Player(new Vector3(0.0f, 14.0f, 0.0f));
