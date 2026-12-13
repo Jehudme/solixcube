@@ -3,6 +3,8 @@ import raylib.*;
 import solix.collections.List;
 import solix.collections.HashMap;
 import solix.core.Optional;
+import solix.core.String;
+import solix.io.Console;
 import solix.sync.Channel;
 import solix.sync.ThreadPool;
 
@@ -855,8 +857,8 @@ public class Chunks implements Node {
     Channel<PreparedChunkMesh> prepared_queue;
     Atomic<int32> active_in_flight;
 
-    public float32 render_distance = 200.0f;
-    public float32 update_distance = 200.0f;
+    public float32 render_distance = 128.0f;
+    public float32 update_distance = 128.0f;
     public float32 raycast_max_distance = 16.0f;
 
     Vector3 last_stream_chunk;
@@ -951,30 +953,34 @@ public class Chunks implements Node {
 
             in_flight_counter.fetch_add(1);
             this.worker_pool.submit(() => {
-                if (chunk.is_unloaded.load()) {
-                    chunk.in_flight.store(false);
+                bool sent_to_queue = false;
+                try {
+                    if (chunk.is_unloaded.load()) {
+                        return;
+                    }
+                    chunk.ensureTerrainGenerated();
+                    if (chunk.is_unloaded.load()) {
+                        return;
+                    }
+                    PreparedChunkMesh prepared = chunk.buildPreparedMesh(
+                        left_data,
+                        right_data,
+                        back_data,
+                        front_data,
+                        task_version
+                    );
+                    if (!chunk.is_unloaded.load() && !out_queue.is_closed()) {
+                        out_queue.send(prepared);
+                        sent_to_queue = true;
+                    }
+                } catch (RuntimeException ex) {
+                    Console::error("Chunk mesh preparation failed: " + String::from_any(ex));
+                } finally {
+                    if (!sent_to_queue) {
+                        chunk.in_flight.store(false);
+                    }
                     in_flight_counter.fetch_sub(1);
-                    return;
                 }
-                chunk.ensureTerrainGenerated();
-                if (chunk.is_unloaded.load()) {
-                    chunk.in_flight.store(false);
-                    in_flight_counter.fetch_sub(1);
-                    return;
-                }
-                PreparedChunkMesh prepared = chunk.buildPreparedMesh(
-                    left_data,
-                    right_data,
-                    back_data,
-                    front_data,
-                    task_version
-                );
-                if (!chunk.is_unloaded.load() && !out_queue.is_closed()) {
-                    out_queue.send(prepared);
-                } else {
-                    chunk.in_flight.store(false);
-                }
-                in_flight_counter.fetch_sub(1);
             });
         }
     }

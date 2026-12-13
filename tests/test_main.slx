@@ -16,15 +16,18 @@ public class TestRunner {
         Vector3 c0 = new Vector3(0.0f, 0.0f, 0.0f);
         Vector3 c1 = new Vector3(1.0f, 0.0f, 0.0f);
 
-        chunks.add(c0);
-        chunks.add(c1);
+        int32 chunk_index = 0;
+        while (chunk_index < 4) {
+            chunks.add(new Vector3((float32)chunk_index, 0.0f, 0.0f));
+            chunk_index = chunk_index + 1;
+        }
 
         int32 waited = 0;
-        while (chunks.pendingPreparedCount() < 2 && waited < 500) {
+        while (chunks.pendingPreparedCount() < 4 && waited < 500) {
             Thread::sleep(10L);
             waited = waited + 1;
         }
-        if (chunks.pendingPreparedCount() < 2) {
+        if (chunks.pendingPreparedCount() < 4) {
             chunks.shutdown();
             return 1;
         }
