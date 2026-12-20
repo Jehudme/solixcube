@@ -59,6 +59,10 @@ public class MyPlayer extends Player {
         this.syncCameraFromState();
     }
 
+    public World getWorld() {
+        return this.world;
+    }
+
     public void attachWorld(World world) {
         this.world = world;
         if (this.world != null) {

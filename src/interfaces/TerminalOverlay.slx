@@ -168,6 +168,15 @@ public class TerminalDispatchBridge {
         TerminalDispatchBridge::activePlayer.setFlyMode(nextFly);
         ctx.reply(nextFly ? "Fly mode: ON" : "Fly mode: OFF");
     }
+
+    public static void handleReload(CommandContext ctx) {
+        if (TerminalDispatchBridge::activePlayer == null || TerminalDispatchBridge::activePlayer.getWorld() == null) {
+            ctx.reply_error("No active world");
+            return;
+        }
+        int32 count = TerminalDispatchBridge::activePlayer.getWorld().getChunkManager().reloadAllChunks();
+        ctx.reply("Reloading " + count + " chunk(s)...");
+    }
 }
 
 public class TerminalOverlay implements Node {
@@ -311,6 +320,14 @@ public class TerminalOverlay implements Node {
                 .about("Toggle or set fly mode")
                 .arg(Arg::string_arg("mode").default_value("toggle").choice("toggle").choice("on").choice("off").help("on, off, or toggle"))
                 .on_execute(TerminalDispatchBridge::handleFly)
+        );
+
+        app.register(
+            new Command("reload")
+                .about("Reload and re-sync all loaded chunks")
+                .add_alias("reloadchunks")
+                .add_alias("rl")
+                .on_execute(TerminalDispatchBridge::handleReload)
         );
 
         return app;

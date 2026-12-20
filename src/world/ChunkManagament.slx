@@ -502,6 +502,90 @@ public class ChunkManagement implements Node {
         return batch;
     }
 
+    // Remeshes a single chunk synchronously on the main thread so player edits and server
+    // chunk deltas appear immediately instead of stalling behind background streaming.
+    private void remeshChunkImmediate(Chunk chunk) {
+        if (this.headless || chunk == null || chunk.isUnloaded.load()) {
+            return;
+        }
+        chunk.ensureTerrainGenerated(this.generator);
+        int32 taskVersion = chunk.version.load();
+
+        Chunk leftC = this.getChunk(chunk.cx - 1, chunk.cz);
+        Chunk rightC = this.getChunk(chunk.cx + 1, chunk.cz);
+        Chunk backC = this.getChunk(chunk.cx, chunk.cz - 1);
+        Chunk frontC = this.getChunk(chunk.cx, chunk.cz + 1);
+
+        uint8[] leftData = (leftC != null && !leftC.isUnloaded.load()) ? leftC.blockTypes : null;
+        uint8[] rightData = (rightC != null && !rightC.isUnloaded.load()) ? rightC.blockTypes : null;
+        uint8[] backData = (backC != null && !backC.isUnloaded.load()) ? backC.blockTypes : null;
+        uint8[] frontData = (frontC != null && !frontC.isUnloaded.load()) ? frontC.blockTypes : null;
+
+        Optional<ChunkScratchBuffers> recycled = this.scratchPool.try_recv();
+        ChunkScratchBuffers scratch = recycled.is_present() ? recycled.get() : new ChunkScratchBuffers();
+        PreparedChunkMesh prepared = chunk.buildPreparedMesh(
+            leftData,
+            rightData,
+            backData,
+            frontData,
+            this.generator,
+            taskVersion,
+            scratch
+        );
+        chunk.applyPreparedMesh(prepared);
+        if (prepared.scratch != null && !this.scratchPool.is_closed()) {
+            this.scratchPool.send(prepared.scratch);
+        }
+        chunk.inFlight.store(false);
+    }
+
+    // Resets streaming flags, marks every loaded chunk dirty, and re-requests deltas from the server.
+    public int32 reloadAllChunks() {
+        this.pendingPrepare.clear();
+        this.pendingPrepareDists.clear();
+        while (this.readyMeshes.size() > 0) {
+            int32 lastIdx = this.readyMeshes.size() - 1;
+            PreparedChunkMesh dropped = this.readyMeshes.remove_at(lastIdx);
+            this.readyMeshDists.remove_at(lastIdx);
+            if (dropped != null && dropped.scratch != null && !this.scratchPool.is_closed()) {
+                this.scratchPool.send(dropped.scratch);
+            }
+        }
+        while (true) {
+            Optional<PreparedChunkMesh> stale = this.preparedQueue.try_recv();
+            if (!stale.is_present()) {
+                break;
+            }
+            PreparedChunkMesh dropped = stale.get();
+            if (dropped != null && dropped.scratch != null && !this.scratchPool.is_closed()) {
+                this.scratchPool.send(dropped.scratch);
+            }
+        }
+        this.activeInFlight.store(0);
+        this.pendingSyncRequests.clear();
+
+        int32 count = this.cachedChunks.size();
+        int32 idx = 0;
+        while (idx < count) {
+            Chunk c = this.cachedChunks.get(idx);
+            if (c != null && !c.isUnloaded.load()) {
+                c.inFlight.store(false);
+                c.builtNeighborMask = 0;
+                c.markDirty();
+                if (!this.headless) {
+                    c.syncRequested.store(false);
+                    this.queueChunkSyncIfNeeded(c);
+                }
+                this.enqueueChunkPrepareDeferred(c);
+            }
+            idx = idx + 1;
+        }
+        this.needsDirtyScan = true;
+        this.dispatchPendingToPool();
+        Logger::info("ChunkMgmt", "Reloading all " + count + " loaded chunk(s)");
+        return count;
+    }
+
     // Applies a serialized delta received from the server to a loaded client chunk.
     public int32 applyChunkDelta(int32 cx, int32 cz, int8[] data) {
         Chunk chunk = this.getChunk(cx, cz);
@@ -513,7 +597,7 @@ public class ChunkManagement implements Node {
         if (applied > 0) {
             this.needsDirtyScan = true;
             if (!this.headless) {
-                this.enqueueChunkPrepare(chunk);
+                this.remeshChunkImmediate(chunk);
             }
             // Mark adjacent chunks dirty so any modified border faces update cleanly.
             this.markChunkDirtyAt(cx - 1, cz);
@@ -548,13 +632,25 @@ public class ChunkManagement implements Node {
         chunk.markDirty();
         this.needsDirtyScan = true;
         if (!this.headless) {
-            this.enqueueChunkPrepare(chunk);
+            this.remeshChunkImmediate(chunk);
         }
         // Remesh adjacent chunks when editing on a border so exposed neighbor faces update cleanly.
-        if (lx == 0) { this.markChunkDirtyAt(cx - 1, cz); }
-        if (lx == CHUNK_WIDTH - 1) { this.markChunkDirtyAt(cx + 1, cz); }
-        if (lz == 0) { this.markChunkDirtyAt(cx, cz - 1); }
-        if (lz == CHUNK_DEPTH - 1) { this.markChunkDirtyAt(cx, cz + 1); }
+        if (lx == 0) {
+            this.markChunkDirtyAt(cx - 1, cz);
+            if (!this.headless) { this.remeshChunkImmediate(this.getChunk(cx - 1, cz)); }
+        }
+        if (lx == CHUNK_WIDTH - 1) {
+            this.markChunkDirtyAt(cx + 1, cz);
+            if (!this.headless) { this.remeshChunkImmediate(this.getChunk(cx + 1, cz)); }
+        }
+        if (lz == 0) {
+            this.markChunkDirtyAt(cx, cz - 1);
+            if (!this.headless) { this.remeshChunkImmediate(this.getChunk(cx, cz - 1)); }
+        }
+        if (lz == CHUNK_DEPTH - 1) {
+            this.markChunkDirtyAt(cx, cz + 1);
+            if (!this.headless) { this.remeshChunkImmediate(this.getChunk(cx, cz + 1)); }
+        }
         return true;
     }
 
@@ -1071,9 +1167,9 @@ public class ChunkManagement implements Node {
         this.dispatchPendingToPool();
 
         float64 uploadStart = GetTime();
-        float64 uploadBudgetSeconds = 0.001;
+        float64 uploadBudgetSeconds = 0.002;
         int32 uploads = 0;
-        int32 maxUploadsPerFrame = 1;
+        int32 maxUploadsPerFrame = 4;
         while (uploads < maxUploadsPerFrame && this.readyMeshes.size() > 0) {
             int32 lastIdx = this.readyMeshes.size() - 1;
             PreparedChunkMesh prepared = this.readyMeshes.remove_at(lastIdx);
@@ -1110,6 +1206,20 @@ public class ChunkManagement implements Node {
             }
             if ((GetTime() - uploadStart) >= uploadBudgetSeconds) {
                 break;
+            }
+        }
+
+        if (this.pendingPrepare.size() == 0 && this.readyMeshes.size() == 0 && this.activeInFlight.load() == 0) {
+            // Self-heal any chunk left flagged inFlight after an aborted worker task.
+            int32 hIdx = 0;
+            int32 hCount = this.cachedChunks.size();
+            while (hIdx < hCount) {
+                Chunk hc = this.cachedChunks.get(hIdx);
+                if (hc != null && hc.inFlight.load()) {
+                    hc.inFlight.store(false);
+                    this.needsDirtyScan = true;
+                }
+                hIdx = hIdx + 1;
             }
         }
 
