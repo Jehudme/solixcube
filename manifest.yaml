@@ -1,61 +1,47 @@
+vars:
+  dependencies: &dependencies
+    raylib:
+      version: "6.4.0"
+      profile: release
+      github: "Jehudme/solix-raylib"
+    solix:
+      version: "4.0.1"
+      profile: release
+      github: "Jehudme/solix-standart"
+    solix_cli:
+      version: "0.1.1"
+      profile: release
+      github: "Jehudme/solix-cli"
+
 configuration:
   name: solixcube
   version: "0.1.0"
   description: A Solix project
   license: Apache-2.0
+
 profiles:
   debug:
     entrypoint: Main::main
     optimization_level: 0
     sources:
-    - src
+      - src
     platforms:
-    - host
-    dependencies:
-      raylib:
-        version: "6.3.0"
-        profile: release
-      solix:
-        version: "4.0.0"
-        profile: release
-      solix_cli:
-        version: "0.1.0"
-        profile: release
-        github: "Jehudme/solix-cli"
+      - host
+    dependencies: *dependencies
   release:
     entrypoint: Main::main
     optimization_level: 3
     sources:
-    - src
+      - src
     platforms:
-    - all
-    dependencies:
-      raylib:
-        version: "6.3.0"
-        profile: release
-      solix:
-        version: "4.0.0"
-        profile: release
-      solix_cli:
-        version: "0.1.0"
-        profile: release
-        github: "Jehudme/solix-cli"
+      - host
+    dependencies: *dependencies
   test:
     entrypoint: TestRunner::test
     optimization_level: 0
     sources:
-    - src
-    - tests
+      - src
+      - tests
     platforms:
-    - host
-    dependencies:
-      raylib:
-        version: "6.3.0"
-        profile: release
-      solix:
-        version: "4.0.0"
-        profile: release
-      solix_cli:
-        version: "0.1.0"
-        profile: release
-        github: "Jehudme/solix-cli"
+      - host
+    dependencies: *dependencies
