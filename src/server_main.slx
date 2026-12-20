@@ -1,0 +1,18 @@
+package solixcube;
+
+import solix.io.Path;
+
+public class ServerMain {
+    public static int32 DEFAULT_PORT = 25565;
+
+    public static int32 runServer() {
+        string bindHost = "0.0.0.0";
+        int32 port = ServerMain::DEFAULT_PORT;
+        Path worldPath = new Path("./worlds/server_world");
+
+        Logger::info("ServerMain", "Starting dedicated headless SolixCube server on " + bindHost + ":" + port);
+        Server server = new Server(bindHost, port, worldPath);
+        server.start();
+        return 0;
+    }
+}

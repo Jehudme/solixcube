@@ -36,6 +36,14 @@ profiles:
     platforms:
       - host
     dependencies: *dependencies
+  server:
+    entrypoint: ServerMain::runServer
+    optimization_level: 3
+    sources:
+      - src
+    platforms:
+      - host
+    dependencies: *dependencies
   test:
     entrypoint: TestRunner::test
     optimization_level: 0
