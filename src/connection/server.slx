@@ -957,9 +957,9 @@ public class Server {
 
         BlockUpdatePacket update = new BlockUpdatePacket(handle.getId(), req.bx, req.by, req.bz, req.blockId);
         int32 sentCount = this.broadcastToChunkSubscribers(cx, cz, update, handle.getId());
-        Logger::debug(
+        Logger::info(
             "Server",
-            "Client #" + handle.getId() + " -> BLOCK_SET_REQUEST (" + req.bx + ", " + req.by + ", " + req.bz + ") id=" + (int32)req.blockId + " -> " + sentCount + " subscriber(s)"
+            "Client #" + handle.getId() + " -> BLOCK_SET_REQUEST (" + req.bx + ", " + req.by + ", " + req.bz + ") chunk=(" + cx + ", " + cz + ") id=" + (int32)req.blockId + " -> " + sentCount + " subscriber(s)"
         );
     }
 
@@ -981,8 +981,11 @@ public class Server {
                 && target.anchorId > 0L) {
                 ChunkAnchor anchor = cm.getAnchor(target.anchorId);
                 if (anchor != null && cm.isChunkInRadius(cx, cz, anchor.position, anchor.radius)) {
-                    target.send(packet);
-                    sent = sent + 1;
+                    if (target.send(packet)) {
+                        sent = sent + 1;
+                    } else {
+                        Logger::error("Server", "Failed to send chunk broadcast packet to Client #" + target.getId());
+                    }
                 }
             }
             idx = idx + 1;

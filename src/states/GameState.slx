@@ -231,7 +231,18 @@ public class GameState implements State {
                 case PacketType::BLOCK_UPDATE:
                     BlockUpdatePacket blockUpd = (BlockUpdatePacket)pkt;
                     if (blockUpd != null) {
-                        this.world.getChunkManager().setBlockId(blockUpd.bx, blockUpd.by, blockUpd.bz, blockUpd.blockId, false);
+                        bool applied = this.world.getChunkManager().setBlockId(blockUpd.bx, blockUpd.by, blockUpd.bz, blockUpd.blockId, false);
+                        if (applied) {
+                            Logger::info(
+                                "World",
+                                "Applied BLOCK_UPDATE from #" + blockUpd.sourceClientId + " (" + blockUpd.bx + ", " + blockUpd.by + ", " + blockUpd.bz + ") id=" + (int32)blockUpd.blockId
+                            );
+                        } else {
+                            Logger::error(
+                                "World",
+                                "Dropped BLOCK_UPDATE from #" + blockUpd.sourceClientId + " (" + blockUpd.bx + ", " + blockUpd.by + ", " + blockUpd.bz + ") id=" + (int32)blockUpd.blockId + " (chunk not loaded or out of bounds)"
+                            );
+                        }
                     }
                     break;
 

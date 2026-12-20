@@ -575,6 +575,18 @@ public class TestRunner {
             return TestRunner::cleanupFail(c1, c2, server, serverThread, 39, "subscribed client 2 did not receive BLOCK_UPDATE remove");
         }
 
+        // Reverse direction: c2 -> c1 must also propagate (both clients subscribed to same chunk).
+        c2.send(new BlockSetRequestPacket(123L, 2, -2, 3, (uint8)BLOCK_TYPE::DIRT));
+        BlockUpdatePacket revPlace = TestRunner::waitForBlockUpdate(c1, 2, -2, 3, 200);
+        if (revPlace == null || revPlace.blockId != (uint8)BLOCK_TYPE::DIRT || revPlace.sourceClientId != c2.getClientId()) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 44, "subscribed client 1 did not receive reverse BLOCK_UPDATE place from client 2");
+        }
+        c2.send(new BlockSetRequestPacket(124L, 2, -2, 3, (uint8)0));
+        BlockUpdatePacket revBreak = TestRunner::waitForBlockUpdate(c1, 2, -2, 3, 200);
+        if (revBreak == null || revBreak.blockId != (uint8)0) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 45, "subscribed client 1 did not receive reverse BLOCK_UPDATE remove from client 2");
+        }
+
         // Block far outside c2's anchor radius must NOT be broadcast to c2.
         c1.send(new BlockSetRequestPacket(122L, 900, 20, 900, (uint8)BLOCK_TYPE::STONE));
         BlockUpdatePacket farUpdate = TestRunner::waitForBlockUpdate(c2, 900, 20, 900, 20);
