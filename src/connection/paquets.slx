@@ -35,7 +35,9 @@ public enum PacketType {
     CHAT_SEND_REQUEST = 24,
     CHAT_BROADCAST = 25,
     BLOCK_SET_REQUEST = 26,
-    BLOCK_UPDATE = 27
+    BLOCK_UPDATE = 27,
+    CHUNK_DATA_REQUEST = 28,
+    CHUNK_DATA_RESPONSE = 29
 }
 
 public class PacketWire {
@@ -71,6 +73,8 @@ public class PacketWire {
             case PacketType::CHAT_BROADCAST: return 25;
             case PacketType::BLOCK_SET_REQUEST: return 26;
             case PacketType::BLOCK_UPDATE: return 27;
+            case PacketType::CHUNK_DATA_REQUEST: return 28;
+            case PacketType::CHUNK_DATA_RESPONSE: return 29;
             default: return 0;
         }
     }
@@ -104,12 +108,14 @@ public class PacketWire {
             case 25: return PacketType::CHAT_BROADCAST;
             case 26: return PacketType::BLOCK_SET_REQUEST;
             case 27: return PacketType::BLOCK_UPDATE;
+            case 28: return PacketType::CHUNK_DATA_REQUEST;
+            case 29: return PacketType::CHUNK_DATA_RESPONSE;
             default: return PacketType::CONNECT_REQUEST;
         }
     }
 
     public static bool isValidPacketType(int32 rawType) {
-        return rawType >= 1 && rawType <= 27;
+        return rawType >= 1 && rawType <= 29;
     }
 
     public static int8[] stringToBytes(string text) {
@@ -473,6 +479,12 @@ public abstract class Packet {
                 break;
             case PacketType::BLOCK_UPDATE:
                 decoded = new BlockUpdatePacket(0L, 0, 0, 0, (uint8)0);
+                break;
+            case PacketType::CHUNK_DATA_REQUEST:
+                decoded = new ChunkDataRequestPacket(0L, 0, 0);
+                break;
+            case PacketType::CHUNK_DATA_RESPONSE:
+                decoded = new ChunkDataResponsePacket(0L, 0, 0, null);
                 break;
             default:
                 return null;
@@ -1565,5 +1577,98 @@ public class BlockUpdatePacket extends Packet {
         this.by = PacketWire::readInt32BE(payload, 12);
         this.bz = PacketWire::readInt32BE(payload, 16);
         this.blockId = (uint8)payload[20];
+    }
+}
+
+// Client -> Server: request serialized delta data for chunk (cx, cz).
+public class ChunkDataRequestPacket extends Packet {
+    public int64 requestId;
+    public int32 cx;
+    public int32 cz;
+
+    public ChunkDataRequestPacket(int64 requestId, int32 cx, int32 cz) : super() {
+        this.requestId = requestId;
+        this.cx = cx;
+        this.cz = cz;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::CHUNK_DATA_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[16];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        PacketWire::writeInt32BE(payload, 8, this.cx);
+        PacketWire::writeInt32BE(payload, 12, this.cz);
+        return new SerializedPacket(PacketType::CHUNK_DATA_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 16) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        int8[] payload = serializedPacket.data;
+        this.requestId = PacketWire::readInt64BE(payload, 0);
+        this.cx = PacketWire::readInt32BE(payload, 8);
+        this.cz = PacketWire::readInt32BE(payload, 12);
+    }
+}
+
+// Server -> Client: serialized block delta bytes for chunk (cx, cz).
+public class ChunkDataResponsePacket extends Packet {
+    public int64 requestId;
+    public int32 cx;
+    public int32 cz;
+    public int8[] data;
+
+    public ChunkDataResponsePacket(int64 requestId, int32 cx, int32 cz, int8[] data) : super() {
+        this.requestId = requestId;
+        this.cx = cx;
+        this.cz = cz;
+        this.data = (data != null) ? data : new int8[0];
+    }
+
+    public override PacketType packetType() {
+        return PacketType::CHUNK_DATA_RESPONSE;
+    }
+
+    public override SerializedPacket serialize() {
+        int32 dataLen = (this.data != null) ? this.data.length : 0;
+        int8[] payload = new int8[20 + dataLen];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        PacketWire::writeInt32BE(payload, 8, this.cx);
+        PacketWire::writeInt32BE(payload, 12, this.cz);
+        PacketWire::writeInt32BE(payload, 16, dataLen);
+        int32 idx = 0;
+        while (idx < dataLen) {
+            payload[20 + idx] = this.data[idx];
+            idx = idx + 1;
+        }
+        return new SerializedPacket(PacketType::CHUNK_DATA_RESPONSE, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 20) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        int8[] payload = serializedPacket.data;
+        this.requestId = PacketWire::readInt64BE(payload, 0);
+        this.cx = PacketWire::readInt32BE(payload, 8);
+        this.cz = PacketWire::readInt32BE(payload, 12);
+        int32 dataLen = PacketWire::readInt32BE(payload, 16);
+        if (dataLen < 0 || payload.length < 20 + dataLen) {
+            this.data = new int8[0];
+            return;
+        }
+        int8[] copy = new int8[dataLen];
+        int32 idx = 0;
+        while (idx < dataLen) {
+            copy[idx] = payload[20 + idx];
+            idx = idx + 1;
+        }
+        this.data = copy;
     }
 }

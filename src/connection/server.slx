@@ -607,6 +607,10 @@ public class Server {
                 this.handleBlockSet(handle, (BlockSetRequestPacket)packet);
                 break;
 
+            case PacketType::CHUNK_DATA_REQUEST:
+                this.handleChunkDataRequest(handle, (ChunkDataRequestPacket)packet);
+                break;
+
             default:
                 break;
         }
@@ -961,6 +965,26 @@ public class Server {
             "Server",
             "Client #" + handle.getId() + " -> BLOCK_SET_REQUEST (" + req.bx + ", " + req.by + ", " + req.bz + ") chunk=(" + cx + ", " + cz + ") id=" + (int32)req.blockId + " -> " + sentCount + " subscriber(s)"
         );
+    }
+
+    private void handleChunkDataRequest(ClientHandle handle, ChunkDataRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        ChunkManagement cm = this.world.getChunkManager();
+        Chunk chunk = cm.loadChunk(req.cx, req.cz);
+        if (chunk == null) {
+            handle.send(new ChunkDataResponsePacket(req.requestId, req.cx, req.cz, new int8[0]));
+            return;
+        }
+        int8[] delta = chunk.serialize();
+        handle.send(new ChunkDataResponsePacket(req.requestId, req.cx, req.cz, delta));
+        if (chunk.hasModifiedBlocks()) {
+            Logger::debug(
+                "Server",
+                "Client #" + handle.getId() + " -> CHUNK_DATA_REQUEST (" + req.cx + ", " + req.cz + ") sent " + chunk.modifiedBlockCount() + " delta block(s)"
+            );
+        }
     }
 
     // Sends a packet to every connected client whose anchor radius covers chunk (cx, cz), excluding excludeClientId.

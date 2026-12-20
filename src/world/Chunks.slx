@@ -115,6 +115,9 @@ public class Chunk implements Node {
     public Atomic<int32> version;
     public Atomic<bool> inFlight;
     public Atomic<bool> terrainJustGenerated;
+    public Atomic<bool> syncRequested;
+    public bool deltaDirty;
+    private Mutex<HashMap<int32, uint8>> deltaLock;
 
     public Chunk(int32 cx, int32 cz) {
         this.cx = cx;
@@ -138,6 +141,9 @@ public class Chunk implements Node {
         this.version = new Atomic<int32>(1);
         this.inFlight = new Atomic<bool>(false);
         this.terrainJustGenerated = new Atomic<bool>(false);
+        this.syncRequested = new Atomic<bool>(false);
+        this.deltaDirty = false;
+        this.deltaLock = new Mutex<HashMap<int32, uint8>>(null);
     }
 
     public int64 key() {
@@ -231,6 +237,16 @@ public class Chunk implements Node {
             this.blockTypes = new uint8[CHUNK_BLOCK_COUNT];
         }
         int32 index = bx + (by * CHUNK_WIDTH) + (bz * CHUNK_WIDTH * CHUNK_HEIGHT);
+        this.setBlockByFlatIndex(index, by, nextId);
+    }
+
+    private void setBlockByFlatIndex(int32 index, int32 by, uint8 nextId) {
+        if (this.blockTypes == null) {
+            if (nextId == (uint8)0) {
+                return;
+            }
+            this.blockTypes = new uint8[CHUNK_BLOCK_COUNT];
+        }
         uint8 prevId = this.blockTypes[index];
         if (prevId == (uint8)0 && nextId != (uint8)0) {
             this.activeCount = this.activeCount + 1;
@@ -241,6 +257,119 @@ public class Chunk implements Node {
             this.activeCount = this.activeCount - 1;
         }
         this.blockTypes[index] = nextId;
+    }
+
+    // Records a block change relative to the procedurally generated default chunk.
+    public void recordBlockDelta(int32 lx, int32 ly, int32 lz, uint8 nextId) {
+        if (!this.isGridInBounds(lx, ly, lz)) {
+            return;
+        }
+        int32 index = lx + (ly * CHUNK_WIDTH) + (lz * CHUNK_WIDTH * CHUNK_HEIGHT);
+        WriteLock<HashMap<int32, uint8>> guard = this.deltaLock.write_lock();
+        HashMap<int32, uint8> map = guard.get();
+        if (map == null) {
+            map = new HashMap<int32, uint8>();
+            guard.set(map);
+        }
+        map.put(index, nextId);
+        guard.unlock();
+        this.deltaDirty = true;
+    }
+
+    public bool hasModifiedBlocks() {
+        WriteLock<HashMap<int32, uint8>> guard = this.deltaLock.write_lock();
+        HashMap<int32, uint8> map = guard.get();
+        bool hasAny = (map != null && map.size() > 0);
+        guard.unlock();
+        return hasAny;
+    }
+
+    public int32 modifiedBlockCount() {
+        WriteLock<HashMap<int32, uint8>> guard = this.deltaLock.write_lock();
+        HashMap<int32, uint8> map = guard.get();
+        int32 count = (map != null) ? map.size() : 0;
+        guard.unlock();
+        return count;
+    }
+
+    // Compact binary delta format (big-endian):
+    // [4B cx][4B cz][4B count]([4B flatIndex][1B blockId])*count
+    public int8[] serialize() {
+        WriteLock<HashMap<int32, uint8>> guard = this.deltaLock.write_lock();
+        HashMap<int32, uint8> map = guard.get();
+        int32 count = (map != null) ? map.size() : 0;
+        int8[] out = new int8[12 + (count * 5)];
+        PacketWire::writeInt32BE(out, 0, this.cx);
+        PacketWire::writeInt32BE(out, 4, this.cz);
+        PacketWire::writeInt32BE(out, 8, count);
+        if (count > 0) {
+            List<int32> keys = map.keys();
+            int32 idx = 0;
+            int32 offset = 12;
+            while (idx < keys.size()) {
+                int32 flatIdx = keys.get(idx);
+                uint8 blockId = map.get(flatIdx);
+                PacketWire::writeInt32BE(out, offset, flatIdx);
+                out[offset + 4] = (int8)blockId;
+                offset = offset + 5;
+                idx = idx + 1;
+            }
+        }
+        guard.unlock();
+        return out;
+    }
+
+    // Applies a serialized delta on top of the default generated terrain.
+    // Returns the number of modified block entries applied.
+    public int32 deserialize(int8[] data, ChunkGenerator generator) {
+        if (data == null || data.length < 12) {
+            return 0;
+        }
+        int32 fileCx = PacketWire::readInt32BE(data, 0);
+        int32 fileCz = PacketWire::readInt32BE(data, 4);
+        int32 count = PacketWire::readInt32BE(data, 8);
+        if (fileCx != this.cx || fileCz != this.cz || count <= 0) {
+            return 0;
+        }
+        if (data.length < 12 + (count * 5)) {
+            return 0;
+        }
+
+        if (generator != null) {
+            this.ensureTerrainGenerated(generator);
+        }
+
+        WriteLock<HashMap<int32, uint8>> guard = this.deltaLock.write_lock();
+        HashMap<int32, uint8> map = guard.get();
+        if (map == null) {
+            map = new HashMap<int32, uint8>();
+            guard.set(map);
+        }
+
+        int32 yStride = CHUNK_WIDTH;
+        int32 zStride = CHUNK_WIDTH * CHUNK_HEIGHT;
+        int32 applied = 0;
+        int32 offset = 12;
+        int32 idx = 0;
+        while (idx < count) {
+            int32 flatIdx = PacketWire::readInt32BE(data, offset);
+            uint8 blockId = (uint8)data[offset + 4];
+            offset = offset + 5;
+            if (flatIdx >= 0 && flatIdx < CHUNK_BLOCK_COUNT) {
+                int32 rem = flatIdx % zStride;
+                int32 by = rem / yStride;
+                this.setBlockByFlatIndex(flatIdx, by, blockId);
+                map.put(flatIdx, blockId);
+                applied = applied + 1;
+            }
+            idx = idx + 1;
+        }
+        guard.unlock();
+
+        if (applied > 0) {
+            this.markDirty();
+        }
+        return applied;
     }
 
     public uint8 getBlockIdRaw(int32 bx, int32 by, int32 bz) {

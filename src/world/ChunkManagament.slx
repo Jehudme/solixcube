@@ -7,6 +7,10 @@ import solix.core.Exception;
 import solix.core.Optional;
 import solix.core.String;
 import solix.io.Console;
+import solix.io.Directory;
+import solix.io.File;
+import solix.io.FileMode;
+import solix.io.FileStream;
 import solix.io.Path;
 import solix.sync.Channel;
 import solix.sync.ThreadPool;
@@ -82,6 +86,8 @@ public class ChunkManagement implements Node {
     private List<float32> pendingPrepareDists;
     private List<PreparedChunkMesh> readyMeshes;
     private List<float32> readyMeshDists;
+    private List<Chunk> pendingSyncRequests;
+    private bool chunkDirEnsured;
 
     private ThreadPool workerPool;
     private Channel<PreparedChunkMesh> preparedQueue;
@@ -110,6 +116,8 @@ public class ChunkManagement implements Node {
         this.pendingPrepareDists = new List<float32>();
         this.readyMeshes = new List<PreparedChunkMesh>();
         this.readyMeshDists = new List<float32>();
+        this.pendingSyncRequests = new List<Chunk>();
+        this.chunkDirEnsured = false;
 
         this.workerPool = new ThreadPool();
         this.preparedQueue = new Channel<PreparedChunkMesh>();
@@ -359,6 +367,163 @@ public class ChunkManagement implements Node {
         return ((dx * dx) + (dz * dz)) <= (radius * radius);
     }
 
+    private string chunkDirPath() {
+        if (this.saveFilePath == null || this.saveFilePath.is_empty()) {
+            return "";
+        }
+        return this.saveFilePath.to_string().data + "/chunks";
+    }
+
+    private string chunkFilePath(int32 cx, int32 cz) {
+        string dir = this.chunkDirPath();
+        if (dir.length == 0) {
+            return "";
+        }
+        return dir + "/c_" + cx + "_" + cz + ".slxc";
+    }
+
+    private bool ensureChunkSaveDir() {
+        if (this.chunkDirEnsured) {
+            return true;
+        }
+        if (this.saveFilePath == null || this.saveFilePath.is_empty()) {
+            return false;
+        }
+        try {
+            string baseDir = this.saveFilePath.to_string().data;
+            if (!Directory::exists(baseDir)) {
+                // Ensure parent folder (e.g. "./worlds") exists before creating save folder.
+                Path parentPath = this.saveFilePath.parent();
+                if (parentPath != null && !parentPath.is_empty()) {
+                    string parentStr = parentPath.to_string().data;
+                    if (!Directory::exists(parentStr)) {
+                        Directory::create_directory(parentStr);
+                    }
+                }
+                Directory::create_directory(baseDir);
+            }
+            string dir = baseDir + "/chunks";
+            if (!Directory::exists(dir)) {
+                Directory::create_directory(dir);
+            }
+            this.chunkDirEnsured = true;
+            return true;
+        } catch (Exception ex) {
+            Logger::error("ChunkMgmt", "Failed creating chunk save dir: " + ex.get_message());
+            return false;
+        }
+    }
+
+    private bool loadChunkDeltaFromDisk(Chunk chunk) {
+        if (!this.headless || chunk == null) {
+            return false;
+        }
+        string filePath = this.chunkFilePath(chunk.cx, chunk.cz);
+        if (filePath.length == 0 || !File::exists(filePath)) {
+            return false;
+        }
+        try {
+            int8[] bytes = File::read_all_bytes(filePath);
+            int32 applied = chunk.deserialize(bytes, this.generator);
+            chunk.deltaDirty = false;
+            if (applied > 0) {
+                Logger::info("ChunkMgmt", "Loaded chunk (" + chunk.cx + ", " + chunk.cz + ") delta from disk (" + applied + " block(s))");
+            }
+            return applied > 0;
+        } catch (Exception ex) {
+            Logger::error("ChunkMgmt", "Failed reading chunk (" + chunk.cx + ", " + chunk.cz + ") delta: " + ex.get_message());
+            return false;
+        }
+    }
+
+    public bool saveChunkDeltaToDisk(Chunk chunk) {
+        if (!this.headless || chunk == null || !chunk.deltaDirty || !chunk.hasModifiedBlocks()) {
+            return false;
+        }
+        if (!this.ensureChunkSaveDir()) {
+            return false;
+        }
+        string filePath = this.chunkFilePath(chunk.cx, chunk.cz);
+        if (filePath.length == 0) {
+            return false;
+        }
+        try {
+            int8[] bytes = chunk.serialize();
+            FileStream stream = new FileStream(filePath, FileMode::WRITE);
+            stream.write(bytes, 0, bytes.length);
+            stream.close();
+            chunk.deltaDirty = false;
+            Logger::debug("ChunkMgmt", "Saved chunk (" + chunk.cx + ", " + chunk.cz + ") delta (" + chunk.modifiedBlockCount() + " block(s), " + bytes.length + " B)");
+            return true;
+        } catch (Exception ex) {
+            Logger::error("ChunkMgmt", "Failed saving chunk (" + chunk.cx + ", " + chunk.cz + ") delta: " + ex.get_message());
+            return false;
+        }
+    }
+
+    public int32 saveDirtyChunkDeltas() {
+        if (!this.headless) {
+            return 0;
+        }
+        int32 saved = 0;
+        int32 idx = 0;
+        int32 count = this.cachedChunks.size();
+        while (idx < count) {
+            Chunk c = this.cachedChunks.get(idx);
+            if (c != null && c.deltaDirty) {
+                if (this.saveChunkDeltaToDisk(c)) {
+                    saved = saved + 1;
+                }
+            }
+            idx = idx + 1;
+        }
+        return saved;
+    }
+
+    private void queueChunkSyncIfNeeded(Chunk chunk) {
+        if (this.headless || chunk == null) {
+            return;
+        }
+        if (chunk.syncRequested.compare_exchange(false, true)) {
+            this.pendingSyncRequests.add(chunk);
+        }
+    }
+
+    public List<Chunk> drainPendingChunkSyncRequests(int32 maxCount) {
+        if (this.pendingSyncRequests.size() == 0 || maxCount <= 0) {
+            return null;
+        }
+        List<Chunk> batch = new List<Chunk>();
+        int32 taken = 0;
+        while (taken < maxCount && this.pendingSyncRequests.size() > 0) {
+            batch.add(this.pendingSyncRequests.remove_at(0));
+            taken = taken + 1;
+        }
+        return batch;
+    }
+
+    // Applies a serialized delta received from the server to a loaded client chunk.
+    public int32 applyChunkDelta(int32 cx, int32 cz, int8[] data) {
+        Chunk chunk = this.getChunk(cx, cz);
+        if (chunk == null || data == null || data.length < 12) {
+            return 0;
+        }
+        int32 applied = chunk.deserialize(data, this.generator);
+        chunk.deltaDirty = false;
+        if (applied > 0) {
+            this.needsDirtyScan = true;
+            if (!this.headless) {
+                this.enqueueChunkPrepare(chunk);
+            }
+            // Mark adjacent chunks dirty so any modified border faces update cleanly.
+            this.markChunkDirtyAt(cx - 1, cz);
+            this.markChunkDirtyAt(cx + 1, cz);
+            this.markChunkDirtyAt(cx, cz - 1);
+            this.markChunkDirtyAt(cx, cz + 1);
+        }
+        return applied;
+    }
+
     // Sets a single voxel by integer block coords, marks chunk (and edge neighbors) dirty, and queues remesh.
     public bool setBlockId(int32 bx, int32 by, int32 bz, uint8 blockId, bool loadIfMissing) {
         float32 wx = (float32)bx * BLOCK_DIMENSIONS.x;
@@ -379,6 +544,7 @@ public class ChunkManagement implements Node {
             return false;
         }
         chunk.setBlockIdRaw(lx, ly, lz, blockId);
+        chunk.recordBlockDelta(lx, ly, lz, blockId);
         chunk.markDirty();
         this.needsDirtyScan = true;
         if (!this.headless) {
@@ -575,6 +741,11 @@ public class ChunkManagement implements Node {
         Chunk created = new Chunk(cx, cz);
         this.loadedChunks.put(key, created);
         this.cachedChunks.add(created);
+        if (this.headless) {
+            this.loadChunkDeltaFromDisk(created);
+        } else {
+            this.queueChunkSyncIfNeeded(created);
+        }
         this.enqueueChunkPrepare(created);
         this.needsDirtyScan = true;
         Logger::debug("ChunkMgmt", "loadChunk(" + cx + ", " + cz + ")");
@@ -587,6 +758,9 @@ public class ChunkManagement implements Node {
             return;
         }
         Chunk removed = this.loadedChunks.remove(key);
+        if (this.headless) {
+            this.saveChunkDeltaToDisk(removed);
+        }
         removed.clearEntities();
         removed.isUnloaded.store(true);
         if (!this.headless) {
@@ -658,6 +832,11 @@ public class ChunkManagement implements Node {
                                 Chunk created = new Chunk(cx, cz);
                                 this.loadedChunks.put(key, created);
                                 this.cachedChunks.add(created);
+                                if (this.headless) {
+                                    this.loadChunkDeltaFromDisk(created);
+                                } else {
+                                    this.queueChunkSyncIfNeeded(created);
+                                }
                                 this.enqueueChunkPrepareDeferred(created);
                                 this.needsDirtyScan = true;
                             }
@@ -852,6 +1031,7 @@ public class ChunkManagement implements Node {
         if (this.anchorsDirty) {
             this.syncChunksForAnchors();
         }
+        this.saveDirtyChunkDeltas();
         this.dispatchPendingToPool();
     }
 
@@ -1014,13 +1194,16 @@ public class ChunkManagement implements Node {
         if (this.scratchPool != null && !this.scratchPool.is_closed()) {
             this.scratchPool.close();
         }
-        if (!this.headless) {
+        if (this.headless) {
+            this.saveDirtyChunkDeltas();
+        } else {
             int32 idx = 0;
             while (idx < this.cachedChunks.size()) {
                 this.cachedChunks.get(idx).unload();
                 idx = idx + 1;
             }
         }
+        this.pendingSyncRequests.clear();
         this.loadedChunks.clear();
         this.cachedChunks.clear();
         this.anchors.clear();

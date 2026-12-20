@@ -246,6 +246,19 @@ public class GameState implements State {
                     }
                     break;
 
+                case PacketType::CHUNK_DATA_RESPONSE:
+                    ChunkDataResponsePacket chunkData = (ChunkDataResponsePacket)pkt;
+                    if (chunkData != null) {
+                        int32 applied = this.world.getChunkManager().applyChunkDelta(chunkData.cx, chunkData.cz, chunkData.data);
+                        if (applied > 0) {
+                            Logger::info(
+                                "World",
+                                "Synced chunk (" + chunkData.cx + ", " + chunkData.cz + ") delta (" + applied + " block(s))"
+                            );
+                        }
+                    }
+                    break;
+
                 default:
                     break;
             }
@@ -375,6 +388,20 @@ public class GameState implements State {
         if (this.world != null) {
             this.world.getChunkManager().updateEntities(app);
             this.world.update(app);
+
+            if (this.client != null && this.client.isConnected()) {
+                List<Chunk> toSync = this.world.getChunkManager().drainPendingChunkSyncRequests(32);
+                if (toSync != null) {
+                    int32 sIdx = 0;
+                    while (sIdx < toSync.size()) {
+                        Chunk sc = toSync.get(sIdx);
+                        if (sc != null) {
+                            this.client.send(new ChunkDataRequestPacket(0L, sc.cx, sc.cz));
+                        }
+                        sIdx = sIdx + 1;
+                    }
+                }
+            }
         }
 
         if (this.client != null && this.client.isConnected()) {

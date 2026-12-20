@@ -184,6 +184,29 @@ public class TestRunner {
         return code;
     }
 
+    private static ChunkDataResponsePacket waitForChunkData(Client client, int32 cx, int32 cz, int32 maxWaits) {
+        int32 waits = 0;
+        while (waits < maxWaits) {
+            List<Packet> incoming = client.drainInbound();
+            if (incoming != null) {
+                int32 idx = 0;
+                while (idx < incoming.size()) {
+                    Packet pkt = incoming.get(idx);
+                    if (pkt.packetType() == PacketType::CHUNK_DATA_RESPONSE) {
+                        ChunkDataResponsePacket resp = (ChunkDataResponsePacket)pkt;
+                        if (resp != null && resp.cx == cx && resp.cz == cz) {
+                            return resp;
+                        }
+                    }
+                    idx = idx + 1;
+                }
+            }
+            Thread::sleep(20L);
+            waits = waits + 1;
+        }
+        return null;
+    }
+
     public static int32 test() {
         Console::println("=== [Test] Headless Server (20 TPS) + 2-Client Entity Sync + World Test ===");
 
@@ -592,6 +615,42 @@ public class TestRunner {
         BlockUpdatePacket farUpdate = TestRunner::waitForBlockUpdate(c2, 900, 20, 900, 20);
         if (farUpdate != null) {
             return TestRunner::cleanupFail(c1, c2, server, serverThread, 40, "unsubscribed client 2 should NOT receive far BLOCK_UPDATE");
+        }
+
+        // 3l. Chunk delta serialize/deserialize round-trip (only changed blocks, not full chunk).
+        ChunkGenerator testGen = new ChunkGenerator((int64)ChunkGenerator::DEFAULT_SEED);
+        Chunk cleanChunk = new Chunk(5, -4);
+        cleanChunk.ensureTerrainGenerated(testGen);
+        int8[] emptyDelta = cleanChunk.serialize();
+        if (emptyDelta.length != 12) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 46, "empty chunk delta must be 12 bytes, got " + emptyDelta.length);
+        }
+        cleanChunk.setBlockIdRaw(2, 84, 4, (uint8)BLOCK_TYPE::BRICK);
+        cleanChunk.recordBlockDelta(2, 84, 4, (uint8)BLOCK_TYPE::BRICK);
+        int8[] singleDelta = cleanChunk.serialize();
+        if (singleDelta.length != 17) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 47, "single-block chunk delta must be 17 bytes, got " + singleDelta.length);
+        }
+        Chunk restoredChunk = new Chunk(5, -4);
+        int32 appliedDelta = restoredChunk.deserialize(singleDelta, testGen);
+        if (appliedDelta != 1 || restoredChunk.getBlockIdRaw(2, 84, 4) != (uint8)BLOCK_TYPE::BRICK) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 48, "chunk deserialize did not restore modified BRICK block");
+        }
+
+        // 3m. Client requests CHUNK_DATA_REQUEST for edited chunk (56, 56) (edited by c1 to STONE above).
+        c2.send(new ChunkDataRequestPacket(125L, 56, 56));
+        ChunkDataResponsePacket chunkResp = TestRunner::waitForChunkData(c2, 56, 56, 200);
+        if (chunkResp == null || chunkResp.data == null || chunkResp.data.length < 17) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 49, "client 2 did not receive CHUNK_DATA_RESPONSE delta for edited chunk (56, 56)");
+        }
+        Chunk clientSyncedChunk = new Chunk(56, 56);
+        int32 syncedCount = clientSyncedChunk.deserialize(chunkResp.data, testGen);
+        if (syncedCount < 1) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 50, "CHUNK_DATA_RESPONSE delta did not apply any blocks");
+        }
+        // Check (900, 20, 900) inside chunk (56, 56): chunk origin is (56*16-8, -64, 56*16-8) = (888, -64, 888).
+        if (clientSyncedChunk.getBlockIdRaw(12, 84, 12) != (uint8)BLOCK_TYPE::STONE) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 51, "synced chunk (56, 56) missing STONE block at local (12, 84, 12)");
         }
 
         // 4. Disconnect c1 and verify c2 receives ENTITY_DESPAWN and the leave broadcast.
