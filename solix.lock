@@ -6,7 +6,7 @@ name = "raylib"
 version = "6.4.0"
 github = "Jehudme/solix-raylib"
 profile = "release"
-sha256 = "c3aaee17133bcdbc0d044237db7bbdc21e3515a93ff8956405941e2e4385eafc"
+sha256 = "ade5e4c1cb00dddfcb29f2262dd42e5abbd79d8617c6fc441e1e83fbd2a2100a"
 
 [packages.solix]
 name = "solix"
