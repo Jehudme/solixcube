@@ -1,0 +1,46 @@
+package solixcube;
+
+import raylib.*;
+import solix.core.Exception;
+import solix.core.String;
+
+public class MenuUi {
+    public static int32 DEFAULT_PORT = 25565;
+
+    public static Rectangle centeredRect(float32 screenW, float32 screenH, float32 w, float32 h) {
+        return new Rectangle((screenW - w) * 0.5f, (screenH - h) * 0.5f, w, h);
+    }
+
+    public static void drawDimBackdrop(float32 screenW, float32 screenH) {
+        DrawRectangle(0, 0, (int32)screenW, (int32)screenH, new Color((uint8)0, (uint8)0, (uint8)0, (uint8)150));
+    }
+
+    public static int32 parsePort(string rawPort, int32 fallback) {
+        if (rawPort == null) {
+            return fallback;
+        }
+        try {
+            String trimmed = new String(rawPort).trim();
+            if (trimmed.length() == 0) {
+                return fallback;
+            }
+            int32 parsed = String::parse_int(trimmed);
+            if (parsed >= 1 && parsed <= 65535) {
+                return parsed;
+            }
+        } catch (Exception ex) {
+        }
+        return -1;
+    }
+
+    public static string cleanText(string raw, string fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        String trimmed = new String(raw).trim();
+        if (trimmed.length() == 0) {
+            return fallback;
+        }
+        return trimmed.data;
+    }
+}

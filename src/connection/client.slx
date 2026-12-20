@@ -1,0 +1,427 @@
+package solixcube;
+
+import raylib.*;
+import solix.collections.List;
+import solix.core.Exception;
+import solix.net.TcpStream;
+import solix.time.Instant;
+
+class ClientNetState {
+    public bool connected;
+    public bool senderRunning;
+    public int64 clientId;
+    public int64 playerEntityUuid;
+    public Vector3 spawnPosition;
+    public bool hasSpawnInfo;
+    public float64 lastPingMs;
+    public bool closedByPeer;
+    public List<Packet> inboundQueue;
+    public List<Packet> outboundEvents;
+    public PlayerSyncPacket pendingPlayerSync;
+
+    public ClientNetState() {
+        this.connected = false;
+        this.senderRunning = false;
+        this.clientId = 0L;
+        this.playerEntityUuid = 0L;
+        this.spawnPosition = new Vector3(0.0f, 14.0f, 0.0f);
+        this.hasSpawnInfo = false;
+        this.lastPingMs = -1.0;
+        this.closedByPeer = false;
+        this.inboundQueue = new List<Packet>();
+        this.outboundEvents = new List<Packet>();
+        this.pendingPlayerSync = null;
+    }
+}
+
+public class Client {
+    public static int64 SYNC_INTERVAL_MS = 50L;
+
+    private string host;
+    private int32 port;
+    private TcpStream stream;
+    private Thread readerThread;
+    private Thread senderThread;
+    private Mutex<ClientNetState> stateLock;
+    private Mutex<int32> sendLock;
+    private int64 nextPingSeq;
+    private Atomic<int32> inboundCount;
+
+    public Client(string host, int32 port) {
+        this.host = host;
+        this.port = port;
+        this.stream = null;
+        this.readerThread = null;
+        this.senderThread = null;
+        this.stateLock = new Mutex<ClientNetState>(new ClientNetState());
+        this.sendLock = new Mutex<int32>(0);
+        this.nextPingSeq = 1L;
+        this.inboundCount = new Atomic<int32>(0);
+    }
+
+    public string getHost() {
+        return this.host;
+    }
+
+    public int32 getPort() {
+        return this.port;
+    }
+
+    public int64 getClientId() {
+        WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+        int64 id = guard.get().clientId;
+        guard.unlock();
+        return id;
+    }
+
+    public int64 getPlayerEntityUuid() {
+        WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+        int64 id = guard.get().playerEntityUuid;
+        guard.unlock();
+        return id;
+    }
+
+    public bool hasSpawnInfo() {
+        WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+        bool ready = guard.get().hasSpawnInfo;
+        guard.unlock();
+        return ready;
+    }
+
+    public Vector3 getSpawnPosition() {
+        WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+        Vector3 pos = guard.get().spawnPosition;
+        guard.unlock();
+        return pos;
+    }
+
+    public float64 getLastPingMs() {
+        WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+        float64 ping = guard.get().lastPingMs;
+        guard.unlock();
+        return ping;
+    }
+
+    public bool isConnected() {
+        WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+        bool active = guard.get().connected;
+        guard.unlock();
+        return active && this.stream != null && this.stream.socket_id > 0;
+    }
+
+    private bool isSenderRunning() {
+        WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+        bool active = guard.get().senderRunning && guard.get().connected;
+        guard.unlock();
+        return active;
+    }
+
+    public bool connect() {
+        if (this.isConnected()) {
+            return true;
+        }
+        string target = this.host + ":" + this.port;
+        try {
+            this.stream = TcpStream::connect_timeout(target, 1500);
+            // Blocking read wakes immediately when packets arrive with zero timeout errors.
+            this.stream.set_write_timeout(500);
+
+            WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+            guard.get().connected = true;
+            guard.get().senderRunning = true;
+            guard.get().closedByPeer = false;
+            guard.get().hasSpawnInfo = false;
+            guard.unlock();
+
+            Client selfRef = this;
+            this.readerThread = new Thread("solixcube-client-recv", () => {
+                selfRef.readLoop();
+            });
+            this.readerThread.start();
+
+            // Dedicated 20 TPS sender thread flushes coalesced PlayerSyncPacket + reliable events.
+            this.senderThread = new Thread("solixcube-client-send", () => {
+                selfRef.sendLoop();
+            });
+            this.senderThread.start();
+
+            ConnectPacket hello = new ConnectPacket(0L, false);
+            this.send(hello);
+            Logger::info("Client", "Connected TCP socket to " + target + ", sent CONNECT_REQUEST");
+            return true;
+        } catch (Exception ex) {
+            this.stream = null;
+            WriteLock<ClientNetState> failGuard = this.stateLock.write_lock();
+            failGuard.get().connected = false;
+            failGuard.get().senderRunning = false;
+            failGuard.unlock();
+            return false;
+        }
+    }
+
+    public bool connectWithRetry(int32 maxAttempts, int64 delayMs) {
+        int32 attempt = 0;
+        while (attempt < maxAttempts) {
+            if (this.connect()) {
+                return true;
+            }
+            attempt = attempt + 1;
+            Thread::sleep(delayMs);
+        }
+        Logger::error("Client", "Failed to connect to " + this.host + ":" + this.port);
+        return false;
+    }
+
+    public void disconnect() {
+        WriteLock<ClientNetState> stopSenderGuard = this.stateLock.write_lock();
+        stopSenderGuard.get().senderRunning = false;
+        stopSenderGuard.unlock();
+
+        if (this.senderThread != null) {
+            try {
+                this.senderThread.join();
+            } catch (Exception ex) {
+            }
+            this.senderThread = null;
+        }
+
+        bool wasConnected = this.isConnected();
+        if (wasConnected) {
+            try {
+                Logger::info("Client", "Sending DISCONNECT_REQUEST (clientId=" + this.getClientId() + ")");
+                this.send(new DisconnectPacket(this.getClientId()));
+            } catch (Exception ex) {
+            }
+        }
+
+        // Wait for reader thread to exit on server's DISCONNECT_REQUEST echo/EOF
+        // before removing the handle from SOCKET_MAP (avoiding cloned-fd blocking read deadlock).
+        if (wasConnected && this.readerThread != null) {
+            try {
+                this.readerThread.join();
+            } catch (Exception ex) {
+            }
+            this.readerThread = null;
+        }
+
+        WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+        guard.get().connected = false;
+        guard.get().pendingPlayerSync = null;
+        guard.get().outboundEvents.clear();
+        guard.get().inboundQueue.clear();
+        this.inboundCount.store(0);
+        guard.unlock();
+
+        WriteLock<int32> sendGuard = this.sendLock.write_lock();
+        if (this.stream != null && this.stream.socket_id > 0) {
+            this.stream.close();
+        }
+        this.stream = null;
+        sendGuard.unlock();
+
+        if (this.readerThread != null) {
+            try {
+                this.readerThread.join();
+            } catch (Exception ex) {
+            }
+            this.readerThread = null;
+        }
+        Logger::info("Client", "Disconnected.");
+    }
+
+    // Immediate ping (bypasses 20 TPS outbound queue for minimal RTT).
+    public void sendPing() {
+        if (!this.isConnected()) {
+            return;
+        }
+        int64 seq = this.nextPingSeq;
+        this.nextPingSeq = this.nextPingSeq + 1L;
+        Logger::debug("Client", "Sending PING_REQUEST #" + seq);
+        this.send(PingPacket::newRequest(this.getClientId(), seq));
+    }
+
+    // Coalesced slot: overwritten every frame so the sender thread always pushes only the newest state at 20 TPS.
+    public void queuePlayerSync(PlayerSyncPacket packet) {
+        if (packet == null) {
+            return;
+        }
+        WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+        guard.get().pendingPlayerSync = packet;
+        guard.unlock();
+    }
+
+    // Reliable ordered event FIFO queue flushed every 20 TPS tick.
+    public void queueEvent(Packet packet) {
+        if (packet == null) {
+            return;
+        }
+        WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+        guard.get().outboundEvents.add(packet);
+        guard.unlock();
+    }
+
+    // Automatically runs packet.serialize() and writes the framed packet to TCP.
+    public bool send(Packet packet) {
+        if (packet == null || !this.isConnected()) {
+            return false;
+        }
+        packet.clientId = this.getClientId();
+        SerializedPacket raw = packet.serialize();
+        WriteLock<int32> guard = this.sendLock.write_lock();
+        bool ok = PacketWire::writeFrame(this.stream, raw);
+        guard.unlock();
+        return ok;
+    }
+
+    public Packet receive() {
+        TcpStream sock = this.stream;
+        if (sock == null || sock.socket_id <= 0) {
+            return null;
+        }
+        bool[] closed = new bool[1];
+        SerializedPacket raw = PacketWire::readFrame(sock, closed);
+        if (closed[0]) {
+            WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+            guard.get().closedByPeer = true;
+            guard.get().connected = false;
+            guard.get().senderRunning = false;
+            guard.unlock();
+            return null;
+        }
+        if (raw == null) {
+            return null;
+        }
+        return Packet::decode(raw);
+    }
+
+    private void sendLoop() {
+        Logger::debug("Client", "Outbound 20 TPS sender thread started");
+        while (this.isSenderRunning()) {
+            Instant tickStart = Instant::now();
+
+            PlayerSyncPacket playerSync = null;
+            List<Packet> events = new List<Packet>();
+
+            WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+            if (guard.get().pendingPlayerSync != null) {
+                playerSync = guard.get().pendingPlayerSync;
+                guard.get().pendingPlayerSync = null;
+            }
+            if (guard.get().outboundEvents.size() > 0) {
+                List<Packet> q = guard.get().outboundEvents;
+                int32 idx = 0;
+                while (idx < q.size()) {
+                    events.add(q.get(idx));
+                    idx = idx + 1;
+                }
+                q.clear();
+            }
+            guard.unlock();
+
+            int32 eIdx = 0;
+            while (eIdx < events.size()) {
+                this.send(events.get(eIdx));
+                eIdx = eIdx + 1;
+            }
+
+            if (playerSync != null) {
+                this.send(playerSync);
+            }
+
+            int64 sleepMs = Client::SYNC_INTERVAL_MS - tickStart.elapsed_millis();
+            if (sleepMs > 0L) {
+                Thread::sleep(sleepMs);
+            }
+        }
+        Logger::debug("Client", "Outbound sender thread stopped");
+    }
+
+    private void readLoop() {
+        while (this.isConnected()) {
+            Packet pkt = this.receive();
+            if (pkt == null) {
+                continue;
+            }
+
+            if (pkt.packetType() == PacketType::PING_REQUEST) {
+                PingPacket req = (PingPacket)pkt;
+                if (req != null) {
+                    Logger::debug("Client", "Recv PING_REQUEST #" + req.sequence + " -> sending PING_RESPONSE");
+                    this.send(req.toResponse(this.getClientId()));
+                }
+                continue;
+            }
+
+            if (pkt.packetType() == PacketType::PING_RESPONSE) {
+                PingPacket resp = (PingPacket)pkt;
+                if (resp != null) {
+                    int64 nowNanos = Instant::now().to_nanoseconds();
+                    int64 rttNanos = nowNanos - resp.sentTimeNanos;
+                    float64 rttMs = ((float64)rttNanos) / 1000000.0;
+                    WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+                    guard.get().lastPingMs = rttMs;
+                    guard.unlock();
+                    Logger::info("Client", "Recv PING_RESPONSE #" + resp.sequence + " (" + rttMs + " ms)");
+                }
+                continue;
+            }
+
+            if (pkt.packetType() == PacketType::DISCONNECT_REQUEST) {
+                Logger::info("Client", "Recv DISCONNECT_REQUEST ack from server");
+                WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+                guard.get().connected = false;
+                guard.get().senderRunning = false;
+                guard.unlock();
+                break;
+            }
+
+            if (pkt.packetType() == PacketType::CONNECT_RESPONSE) {
+                ConnectPacket conn = (ConnectPacket)pkt;
+                WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+                guard.get().clientId = pkt.clientId;
+                if (conn != null) {
+                    guard.get().playerEntityUuid = conn.playerEntityUuid;
+                    guard.get().spawnPosition = conn.spawnPosition;
+                    guard.get().hasSpawnInfo = true;
+                }
+                guard.unlock();
+                Logger::info("Client", "Recv CONNECT_RESPONSE (clientId=" + pkt.clientId + ", playerUuid=" + conn.playerEntityUuid + ")");
+                continue;
+            }
+
+            WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+            guard.get().inboundQueue.add(pkt);
+            this.inboundCount.store(guard.get().inboundQueue.size());
+            guard.unlock();
+        }
+    }
+
+    // Drains queued world/entity sync packets on the main thread (no concurrent Chunk::entities mutation).
+    public List<Packet> drainInbound() {
+        if (this.inboundCount.load() == 0) {
+            return null;
+        }
+        WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+        List<Packet> q = guard.get().inboundQueue;
+        int32 count = q.size();
+        if (count == 0) {
+            this.inboundCount.store(0);
+            guard.unlock();
+            return null;
+        }
+        List<Packet> batch = new List<Packet>();
+        int32 idx = 0;
+        while (idx < count) {
+            batch.add(q.get(idx));
+            idx = idx + 1;
+        }
+        q.clear();
+        this.inboundCount.store(0);
+        guard.unlock();
+        return batch;
+    }
+
+    public void poll() {
+        List<Packet> ignored = this.drainInbound();
+    }
+}

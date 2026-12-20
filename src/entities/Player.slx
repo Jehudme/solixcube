@@ -1,0 +1,147 @@
+package solixcube;
+
+import raylib.*;
+import solix.math.Math;
+
+public class Player extends Entity {
+    public Camera3D camera;
+    public bool headless;
+    public string username;
+
+    // Interpolation targets for smooth remote player rendering between 20 TPS updates.
+    public Vector3 targetPosition;
+    public float32 targetYaw;
+    public float32 targetPitch;
+    public bool hasTarget;
+
+    public Player(int64 uuid, int64 ownerClientId, Vector3 position, bool headless) : super(uuid, ownerClientId, position) {
+        this.headless = headless;
+        this.username = "Player";
+        this.yaw = 0.7f;
+        this.pitch = -0.3f;
+        this.targetPosition = new Vector3(this.position.x, this.position.y, this.position.z);
+        this.targetYaw = this.yaw;
+        this.targetPitch = this.pitch;
+        this.hasTarget = false;
+        this.camera = null;
+
+        if (!headless) {
+            Vector3 dir = this.lookDirection();
+            Vector3 target = new Vector3(
+                this.position.x + dir.x,
+                this.position.y + dir.y,
+                this.position.z + dir.z
+            );
+            this.camera = new Camera3D(
+                new Vector3(this.position.x, this.position.y, this.position.z),
+                target,
+                new Vector3(0.0f, 1.0f, 0.0f),
+                70.0f,
+                (int32)CameraProjection::CAMERA_PERSPECTIVE
+            );
+        }
+    }
+
+    public override EntityType getEntityType() {
+        return EntityType::PLAYER;
+    }
+
+    public Vector3 lookDirection() {
+        float32 cosPitch = (float32)Math::cos((float64)this.pitch);
+        return new Vector3(
+            (float32)Math::sin((float64)this.yaw) * cosPitch,
+            (float32)Math::sin((float64)this.pitch),
+            (float32)Math::cos((float64)this.yaw) * cosPitch
+        );
+    }
+
+    public void syncCameraFromState() {
+        if (this.camera == null) {
+            return;
+        }
+        Vector3 dir = this.lookDirection();
+        this.camera.position = new Vector3(this.position.x, this.position.y, this.position.z);
+        this.camera.target = new Vector3(
+            this.position.x + dir.x,
+            this.position.y + dir.y,
+            this.position.z + dir.z
+        );
+    }
+
+    // Remote snapshot updates set interpolation targets so 60+ FPS rendering stays smooth.
+    public override void applySyncSnapshot(int8[] data) {
+        if (data == null || data.length < 40) {
+            return;
+        }
+        Vector3 nextPos = EntityBytes::readVec3(data, 0);
+        float32 nextYaw = EntityBytes::readFixed32(data, 24);
+        float32 nextPitch = EntityBytes::readFixed32(data, 32);
+
+        this.targetPosition = nextPos;
+        this.targetYaw = nextYaw;
+        this.targetPitch = nextPitch;
+
+        if (!this.hasTarget) {
+            this.position = new Vector3(nextPos.x, nextPos.y, nextPos.z);
+            this.yaw = nextYaw;
+            this.pitch = nextPitch;
+            this.hasTarget = true;
+            this.syncCameraFromState();
+        }
+    }
+
+    private float32 lerpAngle(float32 from, float32 to, float32 alpha) {
+        float32 diff = to - from;
+        while (diff > 3.14159265f) {
+            diff = diff - 6.2831853f;
+        }
+        while (diff < -3.14159265f) {
+            diff = diff + 6.2831853f;
+        }
+        return from + (diff * alpha);
+    }
+
+    public void interpolateTowardTarget(float32 dt) {
+        if (!this.hasTarget) {
+            return;
+        }
+        float32 alpha = dt * 14.0f;
+        if (alpha > 1.0f) {
+            alpha = 1.0f;
+        }
+        if (alpha < 0.0f) {
+            alpha = 0.0f;
+        }
+        this.position.x = this.position.x + ((this.targetPosition.x - this.position.x) * alpha);
+        this.position.y = this.position.y + ((this.targetPosition.y - this.position.y) * alpha);
+        this.position.z = this.position.z + ((this.targetPosition.z - this.position.z) * alpha);
+        this.yaw = this.lerpAngle(this.yaw, this.targetYaw, alpha);
+        this.pitch = this.pitch + ((this.targetPitch - this.pitch) * alpha);
+    }
+
+    public override void update(Application app) {
+        float32 dt = GetFrameTime();
+        if (dt <= 0.0f) {
+            dt = 0.016f;
+        }
+        this.interpolateTowardTarget(dt);
+        this.syncCameraFromState();
+    }
+
+    public override void render(Application app) {
+        if (this.headless) {
+            return;
+        }
+        // Simple cube body + facing indicator cube at camera position/direction.
+        Vector3 dir = this.lookDirection();
+        DrawCube(this.position, 0.8f, 0.8f, 0.8f, Color::SKYBLUE);
+        DrawCubeWires(this.position, 0.82f, 0.82f, 0.82f, Color::DARKBLUE);
+
+        Vector3 frontPos = new Vector3(
+            this.position.x + (dir.x * 0.65f),
+            this.position.y + (dir.y * 0.65f),
+            this.position.z + (dir.z * 0.65f)
+        );
+        DrawCube(frontPos, 0.25f, 0.25f, 0.25f, Color::YELLOW);
+    }
+}

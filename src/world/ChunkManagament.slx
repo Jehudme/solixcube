@@ -1,0 +1,1031 @@
+package solixcube;
+
+import raylib.*;
+import solix.collections.HashMap;
+import solix.collections.List;
+import solix.core.Exception;
+import solix.core.Optional;
+import solix.core.String;
+import solix.io.Console;
+import solix.io.Path;
+import solix.sync.Channel;
+import solix.sync.ThreadPool;
+
+public class ChunkAnchor {
+    public int64 id;
+    public Vector3 position;
+    public float32 radius;
+    public void(*)(Application, int64) updateCallback;
+    public bool dirty;
+
+    public ChunkAnchor(int64 id, Vector3 position, float32 radius, void(*)(Application, int64) updateCallback) {
+        this.id = id;
+        this.position = position;
+        this.radius = radius;
+        this.updateCallback = updateCallback;
+        this.dirty = true;
+    }
+}
+
+public class BlockHit {
+    public int32 bx;
+    public int32 by;
+    public int32 bz;
+    public string blockName;
+    public BLOCK_FACE face;
+    public float32 distance;
+    public int32 neighborBx;
+    public int32 neighborBy;
+    public int32 neighborBz;
+
+    public BlockHit(
+        int32 bx,
+        int32 by,
+        int32 bz,
+        string blockName,
+        BLOCK_FACE face,
+        float32 distance,
+        int32 neighborBx,
+        int32 neighborBy,
+        int32 neighborBz
+    ) {
+        this.bx = bx;
+        this.by = by;
+        this.bz = bz;
+        this.blockName = blockName;
+        this.face = face;
+        this.distance = distance;
+        this.neighborBx = neighborBx;
+        this.neighborBy = neighborBy;
+        this.neighborBz = neighborBz;
+    }
+}
+
+public class ChunkManagement implements Node {
+    public static float32 DEFAULT_SPAWN_ANCHOR_RADIUS = 128.0f;
+
+    private bool headless;
+    private ChunkGenerator generator;
+    private Path saveFilePath;
+
+    private int64 nextAnchorId;
+    private HashMap<int64, ChunkAnchor> anchors;
+    private List<ChunkAnchor> cachedAnchors;
+    private bool anchorsDirty;
+    private bool needsDirtyScan;
+    private HashMap<int64, Chunk> loadedChunks;
+    private List<Chunk> cachedChunks;
+    private HashMap<int64, Entity> entitiesByUuid;
+    private List<Entity> cachedEntities;
+
+    private List<Chunk> pendingPrepare;
+    private List<float32> pendingPrepareDists;
+    private List<PreparedChunkMesh> readyMeshes;
+    private List<float32> readyMeshDists;
+
+    private ThreadPool workerPool;
+    private Channel<PreparedChunkMesh> preparedQueue;
+    private Channel<ChunkScratchBuffers> scratchPool;
+    private Atomic<int32> activeInFlight;
+    private Vector3 priorityOrigin;
+    private int64 spawnAnchorId;
+    public float32 raycastMaxDistance;
+
+    public ChunkManagement(ChunkGenerator generator, Path saveFilePath, bool headless) {
+        this.headless = headless;
+        this.generator = generator;
+        this.saveFilePath = saveFilePath;
+
+        this.nextAnchorId = 1L;
+        this.anchors = new HashMap<int64, ChunkAnchor>();
+        this.cachedAnchors = new List<ChunkAnchor>();
+        this.anchorsDirty = false;
+        this.needsDirtyScan = false;
+        this.loadedChunks = new HashMap<int64, Chunk>();
+        this.cachedChunks = new List<Chunk>();
+        this.entitiesByUuid = new HashMap<int64, Entity>();
+        this.cachedEntities = new List<Entity>();
+
+        this.pendingPrepare = new List<Chunk>();
+        this.pendingPrepareDists = new List<float32>();
+        this.readyMeshes = new List<PreparedChunkMesh>();
+        this.readyMeshDists = new List<float32>();
+
+        this.workerPool = new ThreadPool();
+        this.preparedQueue = new Channel<PreparedChunkMesh>();
+        this.scratchPool = new Channel<ChunkScratchBuffers>();
+        this.activeInFlight = new Atomic<int32>(0);
+        this.priorityOrigin = new Vector3(0.0f, 0.0f, 0.0f);
+        this.spawnAnchorId = 0L;
+        this.raycastMaxDistance = 16.0f;
+
+        // Only the headless server keeps chunks around spawn permanently anchored.
+        if (this.headless) {
+            int32 spawnSurface = this.generator.surfaceHeightAt(0, 0);
+            float32 spawnY = (float32)(spawnSurface - (CHUNK_HEIGHT / 2)) + 2.0f;
+            this.spawnAnchorId = this.createAnchor(
+                new Vector3(0.0f, spawnY, 0.0f),
+                ChunkManagement::DEFAULT_SPAWN_ANCHOR_RADIUS,
+                null
+            );
+        }
+    }
+
+    public int64 getSpawnAnchorId() {
+        return this.spawnAnchorId;
+    }
+
+    public bool isHeadless() {
+        return this.headless;
+    }
+
+    public int32 loadedChunkCount() {
+        return this.cachedChunks.size();
+    }
+
+    public int32 anchorCount() {
+        return this.anchors.size();
+    }
+
+    public int32 entityCount() {
+        return this.entitiesByUuid.size();
+    }
+
+    public Entity getEntityByUuid(int64 uuid) {
+        if (!this.entitiesByUuid.contains_key(uuid)) {
+            return null;
+        }
+        return this.entitiesByUuid.get(uuid);
+    }
+
+    public List<Entity> allEntities() {
+        return this.entitiesByUuid.values();
+    }
+
+    public void registerEntity(Entity entity) {
+        if (entity == null) {
+            return;
+        }
+        if (!this.entitiesByUuid.contains_key(entity.uuid)) {
+            this.cachedEntities.add(entity);
+        }
+        this.entitiesByUuid.put(entity.uuid, entity);
+        this.syncEntityChunk(entity);
+        Logger::debug("ChunkMgmt", "Registered entity uuid=" + entity.uuid + " in chunk (" + entity.chunkX + ", " + entity.chunkZ + ")");
+    }
+
+    public void unregisterEntity(int64 uuid) {
+        if (!this.entitiesByUuid.contains_key(uuid)) {
+            return;
+        }
+        Entity entity = this.entitiesByUuid.remove(uuid);
+        int32 eIdx = 0;
+        while (eIdx < this.cachedEntities.size()) {
+            if (this.cachedEntities.get(eIdx).uuid == uuid) {
+                int32 lastIdx = this.cachedEntities.size() - 1;
+                if (eIdx != lastIdx) {
+                    this.cachedEntities.set(eIdx, this.cachedEntities.get(lastIdx));
+                }
+                this.cachedEntities.remove_at(lastIdx);
+                break;
+            }
+            eIdx = eIdx + 1;
+        }
+        if (entity != null && entity.hasChunk) {
+            Chunk oldChunk = this.getChunk(entity.chunkX, entity.chunkZ);
+            if (oldChunk != null) {
+                oldChunk.removeEntity(uuid);
+            }
+            entity.hasChunk = false;
+        }
+        Logger::debug("ChunkMgmt", "Unregistered entity uuid=" + uuid);
+    }
+
+    // Moves entity between Chunk::entities maps in O(1) when it crosses a chunk boundary.
+    public void syncEntityChunk(Entity entity) {
+        if (entity == null) {
+            return;
+        }
+        int32 newCx = worldToChunkX(entity.position.x);
+        int32 newCz = worldToChunkZ(entity.position.z);
+        if (entity.hasChunk && entity.chunkX == newCx && entity.chunkZ == newCz) {
+            Chunk cur = this.getChunk(newCx, newCz);
+            if (cur != null && !cur.hasEntity(entity.uuid)) {
+                cur.addEntity(entity);
+            }
+            return;
+        }
+        if (entity.hasChunk) {
+            Chunk oldChunk = this.getChunk(entity.chunkX, entity.chunkZ);
+            if (oldChunk != null) {
+                oldChunk.removeEntity(entity.uuid);
+            }
+        }
+        Chunk newChunk = this.loadChunk(newCx, newCz);
+        if (newChunk != null) {
+            newChunk.addEntity(entity);
+        }
+        entity.chunkX = newCx;
+        entity.chunkZ = newCz;
+        entity.hasChunk = true;
+    }
+
+    // Collects all entities residing in chunks within an anchor's XZ radius (used by 20 TPS server interest sync).
+    public List<Entity> collectEntitiesInRadius(Vector3 center, float32 radius, int64 excludeUuid) {
+        List<Entity> result = new List<Entity>();
+        float32 rSq = radius * radius;
+        int32 cIdx = 0;
+        while (cIdx < this.cachedChunks.size()) {
+            Chunk chunk = this.cachedChunks.get(cIdx);
+            if (chunk.entityCount() > 0 && distanceSquaredXZ(chunk.center(), center) <= rSq) {
+                List<Entity> list = chunk.entities.values();
+                int32 eIdx = 0;
+                while (eIdx < list.size()) {
+                    Entity ent = list.get(eIdx);
+                    if (ent != null && ent.uuid != excludeUuid) {
+                        result.add(ent);
+                    }
+                    eIdx = eIdx + 1;
+                }
+            }
+            cIdx = cIdx + 1;
+        }
+        return result;
+    }
+
+    public void clearEntityDirtyFlags() {
+        List<Entity> list = this.entitiesByUuid.values();
+        int32 idx = 0;
+        while (idx < list.size()) {
+            list.get(idx).dirty = false;
+            idx = idx + 1;
+        }
+    }
+
+    public void updateEntities(Application app) {
+        if (this.headless) {
+            return;
+        }
+        int32 count = this.cachedEntities.size();
+        int32 idx = 0;
+        while (idx < count) {
+            Entity ent = this.cachedEntities.get(idx);
+            ent.update(app);
+            this.syncEntityChunk(ent);
+            idx = idx + 1;
+        }
+    }
+
+    // Single-pass chunk stats helper: [loaded, dirty, faces, blocks].
+    public void populateDebugStats(int32[] outStats) {
+        int32 loaded = this.cachedChunks.size();
+        int32 dirty = 0;
+        int32 faces = 0;
+        int32 blocks = 0;
+        int32 idx = 0;
+        while (idx < loaded) {
+            Chunk chunk = this.cachedChunks.get(idx);
+            if (chunk.isDirty) {
+                dirty = dirty + 1;
+            }
+            faces = faces + chunk.faceCount;
+            blocks = blocks + chunk.activeCount;
+            idx = idx + 1;
+        }
+        outStats[0] = loaded;
+        outStats[1] = dirty;
+        outStats[2] = faces;
+        outStats[3] = blocks;
+    }
+
+    public int32 totalFaceCount() {
+        int32 total = 0;
+        int32 idx = 0;
+        while (idx < this.cachedChunks.size()) {
+            total = total + this.cachedChunks.get(idx).faceCount;
+            idx = idx + 1;
+        }
+        return total;
+    }
+
+    public int32 dirtyChunkCount() {
+        int32 total = 0;
+        int32 idx = 0;
+        while (idx < this.cachedChunks.size()) {
+            if (this.cachedChunks.get(idx).isDirty) {
+                total = total + 1;
+            }
+            idx = idx + 1;
+        }
+        return total;
+    }
+
+    public int32 totalBlockCount() {
+        int32 total = 0;
+        int32 idx = 0;
+        while (idx < this.cachedChunks.size()) {
+            total = total + this.cachedChunks.get(idx).activeCount;
+            idx = idx + 1;
+        }
+        return total;
+    }
+
+    // Non-allocating voxel lookup on already-loaded chunks (never triggers chunk generation).
+    public uint8 getLoadedBlockId(int32 bx, int32 by, int32 bz) {
+        float32 wx = (float32)bx * BLOCK_DIMENSIONS.x;
+        float32 wy = (float32)by * BLOCK_DIMENSIONS.y;
+        float32 wz = (float32)bz * BLOCK_DIMENSIONS.z;
+        int32 cx = worldToChunkX(wx);
+        int32 cz = worldToChunkZ(wz);
+        Chunk chunk = this.getChunk(cx, cz);
+        if (chunk == null || chunk.blockTypes == null) {
+            return (uint8)0;
+        }
+        Vector3 local = chunk.toLocal(new Vector3(wx, wy, wz));
+        int32 lx = floorToInt(local.x / BLOCK_DIMENSIONS.x);
+        int32 ly = floorToInt(local.y / BLOCK_DIMENSIONS.y);
+        int32 lz = floorToInt(local.z / BLOCK_DIMENSIONS.z);
+        return chunk.getBlockIdRaw(lx, ly, lz);
+    }
+
+    public bool isChunkInRadius(int32 cx, int32 cz, Vector3 center, float32 radius) {
+        if (center == null) {
+            return false;
+        }
+        float32 cxPos = ((float32)cx * CHUNK_DIMENSION.x);
+        float32 czPos = ((float32)cz * CHUNK_DIMENSION.z);
+        float32 dx = cxPos - center.x;
+        float32 dz = czPos - center.z;
+        return ((dx * dx) + (dz * dz)) <= (radius * radius);
+    }
+
+    // Sets a single voxel by integer block coords, marks chunk (and edge neighbors) dirty, and queues remesh.
+    public bool setBlockId(int32 bx, int32 by, int32 bz, uint8 blockId, bool loadIfMissing) {
+        float32 wx = (float32)bx * BLOCK_DIMENSIONS.x;
+        float32 wy = (float32)by * BLOCK_DIMENSIONS.y;
+        float32 wz = (float32)bz * BLOCK_DIMENSIONS.z;
+        int32 cx = worldToChunkX(wx);
+        int32 cz = worldToChunkZ(wz);
+        Chunk chunk = loadIfMissing ? this.loadChunk(cx, cz) : this.getChunk(cx, cz);
+        if (chunk == null) {
+            return false;
+        }
+        chunk.ensureTerrainGenerated(this.generator);
+        Vector3 local = chunk.toLocal(new Vector3(wx, wy, wz));
+        int32 lx = floorToInt(local.x / BLOCK_DIMENSIONS.x);
+        int32 ly = floorToInt(local.y / BLOCK_DIMENSIONS.y);
+        int32 lz = floorToInt(local.z / BLOCK_DIMENSIONS.z);
+        if (lx < 0 || lx >= CHUNK_WIDTH || ly < 0 || ly >= CHUNK_HEIGHT || lz < 0 || lz >= CHUNK_DEPTH) {
+            return false;
+        }
+        chunk.setBlockIdRaw(lx, ly, lz, blockId);
+        chunk.markDirty();
+        this.needsDirtyScan = true;
+        if (!this.headless) {
+            this.enqueueChunkPrepare(chunk);
+        }
+        // Remesh adjacent chunks when editing on a border so exposed neighbor faces update cleanly.
+        if (lx == 0) { this.markChunkDirtyAt(cx - 1, cz); }
+        if (lx == CHUNK_WIDTH - 1) { this.markChunkDirtyAt(cx + 1, cz); }
+        if (lz == 0) { this.markChunkDirtyAt(cx, cz - 1); }
+        if (lz == CHUNK_DEPTH - 1) { this.markChunkDirtyAt(cx, cz + 1); }
+        return true;
+    }
+
+    // DDA voxel raycast over already-loaded chunks (safe for per-frame F3 overlay).
+    public BlockHit findBlock(Vector3 origin, Vector3 direction) {
+        int32 vx = floorToInt(origin.x / BLOCK_DIMENSIONS.x);
+        int32 vy = floorToInt(origin.y / BLOCK_DIMENSIONS.y);
+        int32 vz = floorToInt(origin.z / BLOCK_DIMENSIONS.z);
+
+        int32 stepX = (direction.x > 0.00001f) ? 1 : ((direction.x < -0.00001f) ? -1 : 0);
+        int32 stepY = (direction.y > 0.00001f) ? 1 : ((direction.y < -0.00001f) ? -1 : 0);
+        int32 stepZ = (direction.z > 0.00001f) ? 1 : ((direction.z < -0.00001f) ? -1 : 0);
+
+        float32 huge = 1000000000.0f;
+        float32 tDeltaX = huge;
+        float32 tMaxX = huge;
+        if (stepX != 0) {
+            tDeltaX = absFloat(BLOCK_DIMENSIONS.x / direction.x);
+            float32 nextX = (float32)(vx + ((stepX > 0) ? 1 : 0)) * BLOCK_DIMENSIONS.x;
+            tMaxX = (nextX - origin.x) / direction.x;
+        }
+
+        float32 tDeltaY = huge;
+        float32 tMaxY = huge;
+        if (stepY != 0) {
+            tDeltaY = absFloat(BLOCK_DIMENSIONS.y / direction.y);
+            float32 nextY = (float32)(vy + ((stepY > 0) ? 1 : 0)) * BLOCK_DIMENSIONS.y;
+            tMaxY = (nextY - origin.y) / direction.y;
+        }
+
+        float32 tDeltaZ = huge;
+        float32 tMaxZ = huge;
+        if (stepZ != 0) {
+            tDeltaZ = absFloat(BLOCK_DIMENSIONS.z / direction.z);
+            float32 nextZ = (float32)(vz + ((stepZ > 0) ? 1 : 0)) * BLOCK_DIMENSIONS.z;
+            tMaxZ = (nextZ - origin.z) / direction.z;
+        }
+
+        float32 traveled = 0.0f;
+        int32 prevVx = vx;
+        int32 prevVy = vy;
+        int32 prevVz = vz;
+        BLOCK_FACE hitFace = BLOCK_FACE::TOP;
+
+        while (traveled <= this.raycastMaxDistance) {
+            uint8 id = this.getLoadedBlockId(vx, vy, vz);
+            if (id != (uint8)0) {
+                BlockModel model = BlockModelRegistry::getModelById((int32)id);
+                string name = (model != null) ? model.name : "unknown";
+                return new BlockHit(vx, vy, vz, name, hitFace, traveled, prevVx, prevVy, prevVz);
+            }
+
+            prevVx = vx;
+            prevVy = vy;
+            prevVz = vz;
+
+            if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+                traveled = tMaxX;
+                tMaxX = tMaxX + tDeltaX;
+                vx = vx + stepX;
+                hitFace = (stepX > 0) ? BLOCK_FACE::LEFT : BLOCK_FACE::RIGHT;
+            } else if (tMaxY <= tMaxZ) {
+                traveled = tMaxY;
+                tMaxY = tMaxY + tDeltaY;
+                vy = vy + stepY;
+                hitFace = (stepY > 0) ? BLOCK_FACE::BOTTOM : BLOCK_FACE::TOP;
+            } else {
+                traveled = tMaxZ;
+                tMaxZ = tMaxZ + tDeltaZ;
+                vz = vz + stepZ;
+                hitFace = (stepZ > 0) ? BLOCK_FACE::BACK : BLOCK_FACE::FRONT;
+            }
+        }
+        return null;
+    }
+
+    public int64 createAnchor(Vector3 position, float32 radius, void(*)(Application, int64) updateCallback) {
+        int64 id = this.nextAnchorId;
+        this.nextAnchorId = this.nextAnchorId + 1L;
+        ChunkAnchor anchor = new ChunkAnchor(id, position, radius, updateCallback);
+        this.anchors.put(id, anchor);
+        this.cachedAnchors.add(anchor);
+        this.anchorsDirty = true;
+        this.syncChunksForAnchors();
+        Logger::info("ChunkMgmt", "Created anchor #" + id + " (radius=" + radius + ", headless=" + this.headless + ", loadedChunks=" + this.cachedChunks.size() + ")");
+        return id;
+    }
+
+    public void removeAnchor(int64 id) {
+        Logger::debug("ChunkMgmt", "Removed anchor #" + id);
+        this.anchors.remove(id);
+        int32 idx = 0;
+        while (idx < this.cachedAnchors.size()) {
+            if (this.cachedAnchors.get(idx).id == id) {
+                int32 lastIdx = this.cachedAnchors.size() - 1;
+                if (idx != lastIdx) {
+                    this.cachedAnchors.set(idx, this.cachedAnchors.get(lastIdx));
+                }
+                this.cachedAnchors.remove_at(lastIdx);
+                break;
+            }
+            idx = idx + 1;
+        }
+        this.anchorsDirty = true;
+    }
+
+    public ChunkAnchor getAnchor(int64 id) {
+        if (!this.anchors.contains_key(id)) {
+            return null;
+        }
+        return this.anchors.get(id);
+    }
+
+    public bool hasAnchor(int64 id) {
+        return this.anchors.contains_key(id);
+    }
+
+    public List<ChunkAnchor> allAnchors() {
+        return this.anchors.values();
+    }
+
+    public void setUpdateCallback(int64 id, void(*)(Application, int64) updateCallback) {
+        ChunkAnchor anchor = this.getAnchor(id);
+        if (anchor != null) {
+            anchor.updateCallback = updateCallback;
+        }
+    }
+
+    public void setAnchorPosition(int64 id, Vector3 position) {
+        ChunkAnchor anchor = this.getAnchor(id);
+        if (anchor != null) {
+            anchor.position = position;
+            anchor.dirty = true;
+            this.anchorsDirty = true;
+        }
+    }
+
+    public void setAnchorRadius(int64 id, float32 radius) {
+        ChunkAnchor anchor = this.getAnchor(id);
+        if (anchor != null) {
+            anchor.radius = radius;
+            anchor.dirty = true;
+            this.anchorsDirty = true;
+        }
+    }
+
+    public Chunk getChunk(int32 cx, int32 cz) {
+        int64 key = packChunkKey(cx, cz);
+        if (!this.loadedChunks.contains_key(key)) {
+            return null;
+        }
+        return this.loadedChunks.get(key);
+    }
+
+    public Chunk getChunkAtGlobalPosition(Vector3 worldPos) {
+        int32 cx = worldToChunkX(worldPos.x);
+        int32 cz = worldToChunkZ(worldPos.z);
+        return this.loadChunk(cx, cz);
+    }
+
+    public Block getBlockAtGlobalPosition(Vector3 worldPos) {
+        Chunk chunk = this.getChunkAtGlobalPosition(worldPos);
+        if (chunk == null) {
+            return null;
+        }
+        return chunk.getBlockAt(worldPos, this.generator);
+    }
+
+    public void setBlockAtGlobalPosition(Vector3 worldPos, Block block) {
+        Chunk chunk = this.getChunkAtGlobalPosition(worldPos);
+        if (chunk == null) {
+            return;
+        }
+        chunk.setBlockAt(worldPos, block, this.generator);
+        this.enqueueChunkPrepare(chunk);
+        this.needsDirtyScan = true;
+    }
+
+    public Chunk loadChunk(int32 cx, int32 cz) {
+        int64 key = packChunkKey(cx, cz);
+        if (this.loadedChunks.contains_key(key)) {
+            return this.loadedChunks.get(key);
+        }
+        Chunk created = new Chunk(cx, cz);
+        this.loadedChunks.put(key, created);
+        this.cachedChunks.add(created);
+        this.enqueueChunkPrepare(created);
+        this.needsDirtyScan = true;
+        Logger::debug("ChunkMgmt", "loadChunk(" + cx + ", " + cz + ")");
+        return created;
+    }
+
+    public void freeChunk(int32 cx, int32 cz) {
+        int64 key = packChunkKey(cx, cz);
+        if (!this.loadedChunks.contains_key(key)) {
+            return;
+        }
+        Chunk removed = this.loadedChunks.remove(key);
+        removed.clearEntities();
+        removed.isUnloaded.store(true);
+        if (!this.headless) {
+            removed.unload();
+        }
+        int32 idx = 0;
+        while (idx < this.cachedChunks.size()) {
+            if (this.cachedChunks.get(idx) == removed) {
+                int32 lastIdx = this.cachedChunks.size() - 1;
+                if (idx != lastIdx) {
+                    this.cachedChunks.set(idx, this.cachedChunks.get(lastIdx));
+                }
+                this.cachedChunks.remove_at(lastIdx);
+                Logger::debug("ChunkMgmt", "freeChunk(" + cx + ", " + cz + ")");
+                break;
+            }
+            idx = idx + 1;
+        }
+    }
+
+    private bool isChunkKeptByAnyAnchor(Chunk chunk) {
+        float32 cxPos = chunk.position.x + (CHUNK_DIMENSION.x * 0.5f);
+        float32 czPos = chunk.position.z + (CHUNK_DIMENSION.z * 0.5f);
+        int32 aCount = this.cachedAnchors.size();
+        int32 idx = 0;
+        while (idx < aCount) {
+            ChunkAnchor anchor = this.cachedAnchors.get(idx);
+            if (anchor != null) {
+                float32 dx = cxPos - anchor.position.x;
+                float32 dz = czPos - anchor.position.z;
+                float32 r = anchor.radius;
+                if (((dx * dx) + (dz * dz)) <= (r * r)) {
+                    return true;
+                }
+            }
+            idx = idx + 1;
+        }
+        return false;
+    }
+
+    private void syncChunksForAnchors() {
+        int32 aCount = this.cachedAnchors.size();
+
+        // Queue any missing chunks within each anchor's radius.
+        int32 aIdx = 0;
+        while (aIdx < aCount) {
+            ChunkAnchor anchor = this.cachedAnchors.get(aIdx);
+            if (anchor != null && anchor.dirty) {
+                this.priorityOrigin = anchor.position;
+                float32 keepDist = anchor.radius;
+                float32 keepDistSq = keepDist * keepDist;
+                int32 rx = floorToInt(keepDist / CHUNK_DIMENSION.x) + 1;
+                int32 rz = floorToInt(keepDist / CHUNK_DIMENSION.z) + 1;
+                int32 baseCx = worldToChunkX(anchor.position.x);
+                int32 baseCz = worldToChunkZ(anchor.position.z);
+
+                int32 dz = -rz;
+                while (dz <= rz) {
+                    int32 cz = baseCz + dz;
+                    float32 centerZ = (float32)cz * CHUNK_DIMENSION.z;
+                    int32 dx = -rx;
+                    while (dx <= rx) {
+                        int32 cx = baseCx + dx;
+                        float32 ddx = ((float32)cx * CHUNK_DIMENSION.x) - anchor.position.x;
+                        float32 ddz = centerZ - anchor.position.z;
+                        if (((ddx * ddx) + (ddz * ddz)) <= keepDistSq) {
+                            int64 key = packChunkKey(cx, cz);
+                            if (!this.loadedChunks.contains_key(key)) {
+                                Chunk created = new Chunk(cx, cz);
+                                this.loadedChunks.put(key, created);
+                                this.cachedChunks.add(created);
+                                this.enqueueChunkPrepareDeferred(created);
+                                this.needsDirtyScan = true;
+                            }
+                        }
+                        dx = dx + 1;
+                    }
+                    dz = dz + 1;
+                }
+                anchor.dirty = false;
+            }
+            aIdx = aIdx + 1;
+        }
+
+        // Unload chunks no longer covered by any anchor.
+        int32 cIdx = this.cachedChunks.size() - 1;
+        while (cIdx >= 0) {
+            Chunk chunk = this.cachedChunks.get(cIdx);
+            if (!this.isChunkKeptByAnyAnchor(chunk)) {
+                chunk.clearEntities();
+                chunk.isUnloaded.store(true);
+                if (!this.headless) {
+                    chunk.unload();
+                }
+                this.loadedChunks.remove(chunk.key());
+                int32 lastIdx = this.cachedChunks.size() - 1;
+                if (cIdx != lastIdx) {
+                    this.cachedChunks.set(cIdx, this.cachedChunks.get(lastIdx));
+                }
+                this.cachedChunks.remove_at(lastIdx);
+            }
+            cIdx = cIdx - 1;
+        }
+        this.anchorsDirty = false;
+        this.dispatchPendingToPool();
+    }
+
+    private int32 binarySearchInsertIndex(List<float32> dists, float32 distSq) {
+        int32 lo = 0;
+        int32 hi = dists.size();
+        int32 steps = 0;
+        while (lo < hi && steps < 8) {
+            int32 mid = (lo + hi) / 2;
+            if (dists.get(mid) > distSq) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+            steps = steps + 1;
+        }
+        return (lo + hi) / 2;
+    }
+
+    private void enqueueChunkPrepareDeferred(Chunk chunk) {
+        if (chunk == null || chunk.isUnloaded.load()) {
+            return;
+        }
+        if (this.workerPool == null || this.workerPool.is_shutdown()) {
+            return;
+        }
+        if (!chunk.inFlight.compare_exchange(false, true)) {
+            return;
+        }
+
+        float32 distSq = distanceSquaredXZ(chunk.center(), this.priorityOrigin);
+        int32 insertIdx = this.binarySearchInsertIndex(this.pendingPrepareDists, distSq);
+        this.pendingPrepare.insert(insertIdx, chunk);
+        this.pendingPrepareDists.insert(insertIdx, distSq);
+    }
+
+    private void enqueueChunkPrepare(Chunk chunk) {
+        this.enqueueChunkPrepareDeferred(chunk);
+        this.dispatchPendingToPool();
+    }
+
+    private void dispatchPendingToPool() {
+        if (this.workerPool == null || this.workerPool.is_shutdown()) {
+            return;
+        }
+        int32 maxInFlight = 4;
+        while (this.pendingPrepare.size() > 0 && this.activeInFlight.load() < maxInFlight) {
+            int32 lastIdx = this.pendingPrepare.size() - 1;
+            Chunk chunk = this.pendingPrepare.remove_at(lastIdx);
+            this.pendingPrepareDists.remove_at(lastIdx);
+
+            if (chunk == null || chunk.isUnloaded.load()) {
+                if (chunk != null) {
+                    chunk.inFlight.store(false);
+                }
+                continue;
+            }
+
+            Chunk leftC = this.getChunk(chunk.cx - 1, chunk.cz);
+            Chunk rightC = this.getChunk(chunk.cx + 1, chunk.cz);
+            Chunk backC = this.getChunk(chunk.cx, chunk.cz - 1);
+            Chunk frontC = this.getChunk(chunk.cx, chunk.cz + 1);
+            int32 taskVersion = chunk.version.load();
+
+            ChunkGenerator genRef = this.generator;
+            Channel<PreparedChunkMesh> outQueue = this.preparedQueue;
+            Channel<ChunkScratchBuffers> scratchPoolRef = this.scratchPool;
+            Atomic<int32> inFlightCounter = this.activeInFlight;
+            bool isHeadless = this.headless;
+
+            inFlightCounter.fetch_add(1);
+            this.workerPool.submit(() => {
+                bool sentToQueue = false;
+                ChunkScratchBuffers scratch = null;
+                try {
+                    if (chunk.isUnloaded.load()) {
+                        return;
+                    }
+                    chunk.ensureTerrainGenerated(genRef);
+                    if (chunk.isUnloaded.load()) {
+                        return;
+                    }
+                    if (isHeadless) {
+                        chunk.isDirty = false;
+                        return;
+                    }
+                    // Generate any already-loaded neighbors on the worker thread before meshing
+                    // so the chunk builds with all 4 real borders on its very first upload.
+                    uint8[] leftData = null;
+                    if (leftC != null && !leftC.isUnloaded.load()) {
+                        leftC.ensureTerrainGenerated(genRef);
+                        leftData = leftC.blockTypes;
+                    }
+                    uint8[] rightData = null;
+                    if (rightC != null && !rightC.isUnloaded.load()) {
+                        rightC.ensureTerrainGenerated(genRef);
+                        rightData = rightC.blockTypes;
+                    }
+                    uint8[] backData = null;
+                    if (backC != null && !backC.isUnloaded.load()) {
+                        backC.ensureTerrainGenerated(genRef);
+                        backData = backC.blockTypes;
+                    }
+                    uint8[] frontData = null;
+                    if (frontC != null && !frontC.isUnloaded.load()) {
+                        frontC.ensureTerrainGenerated(genRef);
+                        frontData = frontC.blockTypes;
+                    }
+                    Optional<ChunkScratchBuffers> recycled = scratchPoolRef.try_recv();
+                    scratch = recycled.is_present() ? recycled.get() : new ChunkScratchBuffers();
+                    PreparedChunkMesh prepared = chunk.buildPreparedMesh(
+                        leftData,
+                        rightData,
+                        backData,
+                        frontData,
+                        genRef,
+                        taskVersion,
+                        scratch
+                    );
+                    if (!chunk.isUnloaded.load() && !outQueue.is_closed()) {
+                        outQueue.send(prepared);
+                        sentToQueue = true;
+                        scratch = null;
+                    }
+                } catch (Exception ex) {
+                    Console::println("[ChunkManagement] Worker error: " + ex.get_message());
+                } finally {
+                    if (scratch != null && !scratchPoolRef.is_closed()) {
+                        scratchPoolRef.send(scratch);
+                    }
+                    if (!sentToQueue) {
+                        chunk.inFlight.store(false);
+                    }
+                    inFlightCounter.fetch_sub(1);
+                }
+            });
+        }
+    }
+
+    private void markChunkDirtyAt(int32 cx, int32 cz) {
+        Chunk neighbor = this.getChunk(cx, cz);
+        if (neighbor != null && !neighbor.isUnloaded.load()) {
+            neighbor.markDirty();
+            this.needsDirtyScan = true;
+        }
+    }
+
+    // Only remesh a neighbor when it already finished meshing without *this* specific side.
+    private void markNeighborDirtyOnTerrainReady(int32 cx, int32 cz, int32 sideBit) {
+        Chunk neighbor = this.getChunk(cx, cz);
+        if (neighbor == null || neighbor.isUnloaded.load() || neighbor.isDirty || (neighbor.builtNeighborMask & sideBit) != 0) {
+            return;
+        }
+        neighbor.markDirty();
+        this.needsDirtyScan = true;
+    }
+
+    public void updateHeadless() {
+        if (this.anchorsDirty) {
+            this.syncChunksForAnchors();
+        }
+        this.dispatchPendingToPool();
+    }
+
+    public void update(Application app) {
+        int32 aCount = this.cachedAnchors.size();
+        int32 aIdx = 0;
+        while (aIdx < aCount) {
+            ChunkAnchor anchor = this.cachedAnchors.get(aIdx);
+            if (anchor != null && anchor.updateCallback != null) {
+                anchor.updateCallback(app, anchor.id);
+            }
+            aIdx = aIdx + 1;
+        }
+
+        if (this.anchorsDirty) {
+            this.syncChunksForAnchors();
+        }
+
+        if (this.headless) {
+            this.dispatchPendingToPool();
+            return;
+        }
+
+        bool uploadedAny = false;
+        while (true) {
+            Optional<PreparedChunkMesh> item = this.preparedQueue.try_recv();
+            if (!item.is_present()) {
+                break;
+            }
+            PreparedChunkMesh prepared = item.get();
+            float32 distSq = distanceSquaredXZ(prepared.chunk.center(), this.priorityOrigin);
+            int32 insertIdx = this.binarySearchInsertIndex(this.readyMeshDists, distSq);
+            this.readyMeshes.insert(insertIdx, prepared);
+            this.readyMeshDists.insert(insertIdx, distSq);
+        }
+
+        this.dispatchPendingToPool();
+
+        float64 uploadStart = GetTime();
+        float64 uploadBudgetSeconds = 0.001;
+        int32 uploads = 0;
+        int32 maxUploadsPerFrame = 1;
+        while (uploads < maxUploadsPerFrame && this.readyMeshes.size() > 0) {
+            int32 lastIdx = this.readyMeshes.size() - 1;
+            PreparedChunkMesh prepared = this.readyMeshes.remove_at(lastIdx);
+            this.readyMeshDists.remove_at(lastIdx);
+            Chunk target = prepared.chunk;
+            target.inFlight.store(false);
+
+            if (target.isUnloaded.load() || this.getChunk(prepared.cx, prepared.cz) != target) {
+                if (prepared.scratch != null && !this.scratchPool.is_closed()) {
+                    this.scratchPool.send(prepared.scratch);
+                }
+                continue;
+            }
+
+            target.applyPreparedMesh(prepared);
+            if (prepared.scratch != null && !this.scratchPool.is_closed()) {
+                this.scratchPool.send(prepared.scratch);
+            }
+            uploads = uploads + 1;
+            uploadedAny = true;
+
+            if (target.terrainJustGenerated.compare_exchange(true, false)) {
+                // sideBit is which neighbor of the *target neighbor* we are:
+                // left neighbor (cx-1) is missing its right side (bit 2), etc.
+                this.markNeighborDirtyOnTerrainReady(prepared.cx - 1, prepared.cz, 2);
+                this.markNeighborDirtyOnTerrainReady(prepared.cx + 1, prepared.cz, 1);
+                this.markNeighborDirtyOnTerrainReady(prepared.cx, prepared.cz - 1, 8);
+                this.markNeighborDirtyOnTerrainReady(prepared.cx, prepared.cz + 1, 4);
+            }
+            if (target.version.load() != prepared.version) {
+                target.markDirty();
+                this.enqueueChunkPrepare(target);
+                this.needsDirtyScan = true;
+            }
+            if ((GetTime() - uploadStart) >= uploadBudgetSeconds) {
+                break;
+            }
+        }
+
+        if (!this.needsDirtyScan && !uploadedAny && this.readyMeshes.size() == 0 && this.pendingPrepare.size() == 0 && this.activeInFlight.load() == 0) {
+            return;
+        }
+
+        Chunk closestDirty = null;
+        float32 closestDistSq = 1000000000.0f;
+        int32 idx = 0;
+        int32 cCount = this.cachedChunks.size();
+        while (idx < cCount) {
+            Chunk chunk = this.cachedChunks.get(idx);
+            if (chunk.isDirty && !chunk.inFlight.load()) {
+                float32 dx = (chunk.position.x + (CHUNK_DIMENSION.x * 0.5f)) - this.priorityOrigin.x;
+                float32 dz = (chunk.position.z + (CHUNK_DIMENSION.z * 0.5f)) - this.priorityOrigin.z;
+                float32 distSq = (dx * dx) + (dz * dz);
+                if (distSq < closestDistSq) {
+                    closestDirty = chunk;
+                    closestDistSq = distSq;
+                }
+            }
+            idx = idx + 1;
+        }
+        if (closestDirty != null) {
+            this.enqueueChunkPrepare(closestDirty);
+            this.needsDirtyScan = true;
+        } else {
+            this.needsDirtyScan = false;
+        }
+    }
+
+    public void render(Application app) {
+        if (this.headless) {
+            return;
+        }
+        int32 cCount = this.cachedChunks.size();
+        int32 idx = 0;
+        while (idx < cCount) {
+            this.cachedChunks.get(idx).render(app);
+            idx = idx + 1;
+        }
+    }
+
+    public void renderWithCamera(Application app, Vector3 camPos, Vector3 camLook) {
+        if (this.headless) {
+            return;
+        }
+        float32 halfW = CHUNK_DIMENSION.x * 0.5f;
+        float32 halfD = CHUNK_DIMENSION.z * 0.5f;
+        float32 camX = camPos.x;
+        float32 camZ = camPos.z;
+        float32 lookX = camLook.x;
+        float32 lookZ = camLook.z;
+        int32 cCount = this.cachedChunks.size();
+        int32 idx = 0;
+        while (idx < cCount) {
+            Chunk chunk = this.cachedChunks.get(idx);
+            float32 dx = (chunk.position.x + halfW) - camX;
+            float32 dz = (chunk.position.z + halfD) - camZ;
+            float32 distSq = (dx * dx) + (dz * dz);
+            if (distSq > 576.0f) {
+                float32 dotPad = (dx * lookX) + (dz * lookZ) + 18.0f;
+                if (dotPad < 0.0f || (dotPad * dotPad) < (0.18f * distSq)) {
+                    idx = idx + 1;
+                    continue;
+                }
+            }
+            chunk.render(app);
+            idx = idx + 1;
+        }
+    }
+
+    public void shutdown() {
+        if (this.workerPool != null && !this.workerPool.is_shutdown()) {
+            this.workerPool.shutdown();
+            this.workerPool.await_termination();
+        }
+        if (this.preparedQueue != null && !this.preparedQueue.is_closed()) {
+            this.preparedQueue.close();
+        }
+        if (this.scratchPool != null && !this.scratchPool.is_closed()) {
+            this.scratchPool.close();
+        }
+        if (!this.headless) {
+            int32 idx = 0;
+            while (idx < this.cachedChunks.size()) {
+                this.cachedChunks.get(idx).unload();
+                idx = idx + 1;
+            }
+        }
+        this.loadedChunks.clear();
+        this.cachedChunks.clear();
+        this.anchors.clear();
+        this.cachedAnchors.clear();
+        this.entitiesByUuid.clear();
+        this.cachedEntities.clear();
+    }
+}

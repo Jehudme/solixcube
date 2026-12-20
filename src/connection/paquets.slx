@@ -1,0 +1,1569 @@
+package solixcube;
+
+import raylib.*;
+import solix.collections.List;
+import solix.core.Exception;
+import solix.core.RuntimeException;
+import solix.core.String;
+import solix.net.TcpStream;
+import solix.time.Instant;
+
+public enum PacketType {
+    CONNECT_REQUEST = 1,
+    CONNECT_RESPONSE = 2,
+    DISCONNECT_REQUEST = 3,
+    PING_REQUEST = 4,
+    PING_RESPONSE = 5,
+    PLAYER_SYNC_PUSH = 6,
+    ENTITY_SYNC_BATCH = 7,
+    ENTITY_DESPAWN = 8,
+    COMMAND_RESPONSE = 9,
+    ANCHOR_CREATE_REQUEST = 10,
+    ANCHOR_REMOVE_REQUEST = 11,
+    ANCHOR_SET_POSITION_REQUEST = 12,
+    ANCHOR_SET_RADIUS_REQUEST = 13,
+    ANCHOR_LIST_REQUEST = 14,
+    ANCHOR_LIST_RESPONSE = 15,
+    SET_SPAWN_REQUEST = 16,
+    TELEPORT_PLAYER_REQUEST = 17,
+    PLAYER_TELEPORT = 18,
+    SET_VIEW_RADIUS_REQUEST = 19,
+    SERVER_INFO_REQUEST = 20,
+    SERVER_INFO_RESPONSE = 21,
+    LIST_PLAYERS_REQUEST = 22,
+    LIST_PLAYERS_RESPONSE = 23,
+    CHAT_SEND_REQUEST = 24,
+    CHAT_BROADCAST = 25,
+    BLOCK_SET_REQUEST = 26,
+    BLOCK_UPDATE = 27
+}
+
+public class PacketWire {
+    public static int32 HEADER_SIZE = 20;
+    public static int32 MAX_PAYLOAD_SIZE = 1048576;
+
+    public static int32 packetTypeToInt(PacketType packetType) {
+        switch (packetType) {
+            case PacketType::CONNECT_REQUEST: return 1;
+            case PacketType::CONNECT_RESPONSE: return 2;
+            case PacketType::DISCONNECT_REQUEST: return 3;
+            case PacketType::PING_REQUEST: return 4;
+            case PacketType::PING_RESPONSE: return 5;
+            case PacketType::PLAYER_SYNC_PUSH: return 6;
+            case PacketType::ENTITY_SYNC_BATCH: return 7;
+            case PacketType::ENTITY_DESPAWN: return 8;
+            case PacketType::COMMAND_RESPONSE: return 9;
+            case PacketType::ANCHOR_CREATE_REQUEST: return 10;
+            case PacketType::ANCHOR_REMOVE_REQUEST: return 11;
+            case PacketType::ANCHOR_SET_POSITION_REQUEST: return 12;
+            case PacketType::ANCHOR_SET_RADIUS_REQUEST: return 13;
+            case PacketType::ANCHOR_LIST_REQUEST: return 14;
+            case PacketType::ANCHOR_LIST_RESPONSE: return 15;
+            case PacketType::SET_SPAWN_REQUEST: return 16;
+            case PacketType::TELEPORT_PLAYER_REQUEST: return 17;
+            case PacketType::PLAYER_TELEPORT: return 18;
+            case PacketType::SET_VIEW_RADIUS_REQUEST: return 19;
+            case PacketType::SERVER_INFO_REQUEST: return 20;
+            case PacketType::SERVER_INFO_RESPONSE: return 21;
+            case PacketType::LIST_PLAYERS_REQUEST: return 22;
+            case PacketType::LIST_PLAYERS_RESPONSE: return 23;
+            case PacketType::CHAT_SEND_REQUEST: return 24;
+            case PacketType::CHAT_BROADCAST: return 25;
+            case PacketType::BLOCK_SET_REQUEST: return 26;
+            case PacketType::BLOCK_UPDATE: return 27;
+            default: return 0;
+        }
+    }
+
+    public static PacketType packetTypeFromInt(int32 rawType) {
+        switch (rawType) {
+            case 1: return PacketType::CONNECT_REQUEST;
+            case 2: return PacketType::CONNECT_RESPONSE;
+            case 3: return PacketType::DISCONNECT_REQUEST;
+            case 4: return PacketType::PING_REQUEST;
+            case 5: return PacketType::PING_RESPONSE;
+            case 6: return PacketType::PLAYER_SYNC_PUSH;
+            case 7: return PacketType::ENTITY_SYNC_BATCH;
+            case 8: return PacketType::ENTITY_DESPAWN;
+            case 9: return PacketType::COMMAND_RESPONSE;
+            case 10: return PacketType::ANCHOR_CREATE_REQUEST;
+            case 11: return PacketType::ANCHOR_REMOVE_REQUEST;
+            case 12: return PacketType::ANCHOR_SET_POSITION_REQUEST;
+            case 13: return PacketType::ANCHOR_SET_RADIUS_REQUEST;
+            case 14: return PacketType::ANCHOR_LIST_REQUEST;
+            case 15: return PacketType::ANCHOR_LIST_RESPONSE;
+            case 16: return PacketType::SET_SPAWN_REQUEST;
+            case 17: return PacketType::TELEPORT_PLAYER_REQUEST;
+            case 18: return PacketType::PLAYER_TELEPORT;
+            case 19: return PacketType::SET_VIEW_RADIUS_REQUEST;
+            case 20: return PacketType::SERVER_INFO_REQUEST;
+            case 21: return PacketType::SERVER_INFO_RESPONSE;
+            case 22: return PacketType::LIST_PLAYERS_REQUEST;
+            case 23: return PacketType::LIST_PLAYERS_RESPONSE;
+            case 24: return PacketType::CHAT_SEND_REQUEST;
+            case 25: return PacketType::CHAT_BROADCAST;
+            case 26: return PacketType::BLOCK_SET_REQUEST;
+            case 27: return PacketType::BLOCK_UPDATE;
+            default: return PacketType::CONNECT_REQUEST;
+        }
+    }
+
+    public static bool isValidPacketType(int32 rawType) {
+        return rawType >= 1 && rawType <= 27;
+    }
+
+    public static int8[] stringToBytes(string text) {
+        if (text == null || text.length == 0) {
+            return new int8[0];
+        }
+        return new String(text).to_utf8_bytes();
+    }
+
+    public static void writeStringBytes(int8[] buf, int32 offset, int8[] strBytes) {
+        int32 len = (strBytes != null) ? strBytes.length : 0;
+        PacketWire::writeInt32BE(buf, offset, len);
+        int32 idx = 0;
+        while (idx < len) {
+            buf[offset + 4 + idx] = strBytes[idx];
+            idx = idx + 1;
+        }
+    }
+
+    public static string readString(int8[] buf, int32 offset) {
+        if (buf == null || offset + 4 > buf.length) {
+            return "";
+        }
+        int32 len = PacketWire::readInt32BE(buf, offset);
+        if (len <= 0 || offset + 4 + len > buf.length) {
+            return "";
+        }
+        int8[] slice = new int8[len];
+        int32 idx = 0;
+        while (idx < len) {
+            slice[idx] = buf[offset + 4 + idx];
+            idx = idx + 1;
+        }
+        return String::from_utf8_bytes(slice).data;
+    }
+
+    public static void writeInt32BE(int8[] buf, int32 offset, int32 value) {
+        buf[offset] = (int8)((value >> 24) & 255);
+        buf[offset + 1] = (int8)((value >> 16) & 255);
+        buf[offset + 2] = (int8)((value >> 8) & 255);
+        buf[offset + 3] = (int8)(value & 255);
+    }
+
+    public static int32 readInt32BE(int8[] buf, int32 offset) {
+        int32 b0 = ((int32)buf[offset]) & 255;
+        int32 b1 = ((int32)buf[offset + 1]) & 255;
+        int32 b2 = ((int32)buf[offset + 2]) & 255;
+        int32 b3 = ((int32)buf[offset + 3]) & 255;
+        return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+    }
+
+    public static void writeInt64BE(int8[] buf, int32 offset, int64 value) {
+        buf[offset] = (int8)((value >> 56) & 255L);
+        buf[offset + 1] = (int8)((value >> 48) & 255L);
+        buf[offset + 2] = (int8)((value >> 40) & 255L);
+        buf[offset + 3] = (int8)((value >> 32) & 255L);
+        buf[offset + 4] = (int8)((value >> 24) & 255L);
+        buf[offset + 5] = (int8)((value >> 16) & 255L);
+        buf[offset + 6] = (int8)((value >> 8) & 255L);
+        buf[offset + 7] = (int8)(value & 255L);
+    }
+
+    public static int64 readInt64BE(int8[] buf, int32 offset) {
+        int64 result = 0L;
+        int32 idx = 0;
+        while (idx < 8) {
+            int64 byteVal = ((int64)buf[offset + idx]) & 255L;
+            result = (result << 8) | byteVal;
+            idx = idx + 1;
+        }
+        return result;
+    }
+
+    // Sends a SerializedPacket frame over TCP:
+    // [4B payloadLen][4B type][8B clientId][8B sentTimeNanos][payloadLen bytes data]
+    public static bool writeFrame(TcpStream stream, SerializedPacket packet) {
+        if (stream == null || stream.socket_id <= 0 || packet == null) {
+            return false;
+        }
+        int8[] frame = packet.encodeFrame();
+        int32 total = frame.length;
+        int32 sent = 0;
+        try {
+            while (sent < total) {
+                int8[] chunk = frame;
+                if (sent > 0) {
+                    int32 remaining = total - sent;
+                    chunk = new int8[remaining];
+                    int32 idx = 0;
+                    while (idx < remaining) {
+                        chunk[idx] = frame[sent + idx];
+                        idx = idx + 1;
+                    }
+                }
+                int32 written = stream.write(chunk);
+                if (written <= 0) {
+                    return false;
+                }
+                sent = sent + written;
+            }
+            return true;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    public static SerializedPacket readFrame(TcpStream stream, bool[] closedOut) {
+        closedOut[0] = false;
+        if (stream == null || stream.socket_id <= 0) {
+            closedOut[0] = true;
+            return null;
+        }
+
+        int8[] lenBuf = PacketWire::readExact(stream, 4, true, closedOut);
+        if (lenBuf == null) {
+            return null;
+        }
+
+        int32 payloadLen = PacketWire::readInt32BE(lenBuf, 0);
+        if (payloadLen < 0 || payloadLen > PacketWire::MAX_PAYLOAD_SIZE) {
+            closedOut[0] = true;
+            return null;
+        }
+
+        int8[] headerBuf = PacketWire::readExact(stream, PacketWire::HEADER_SIZE, false, closedOut);
+        if (headerBuf == null) {
+            closedOut[0] = true;
+            return null;
+        }
+
+        int8[] payload = new int8[payloadLen];
+        if (payloadLen > 0) {
+            payload = PacketWire::readExact(stream, payloadLen, false, closedOut);
+            if (payload == null) {
+                closedOut[0] = true;
+                return null;
+            }
+        }
+
+        int32 rawType = PacketWire::readInt32BE(headerBuf, 0);
+        if (!PacketWire::isValidPacketType(rawType)) {
+            closedOut[0] = true;
+            return null;
+        }
+
+        int64 clientId = PacketWire::readInt64BE(headerBuf, 4);
+        int64 sentTimeNanos = PacketWire::readInt64BE(headerBuf, 12);
+        Instant sentInstant = new Instant(sentTimeNanos);
+        SerializedPacket packet = new SerializedPacket(
+            PacketWire::packetTypeFromInt(rawType),
+            clientId,
+            sentInstant,
+            payload
+        );
+        packet.recvTime = Instant::now();
+        return packet;
+    }
+
+    private static int8[] readExact(TcpStream stream, int32 needed, bool allowTimeoutBeforeFirstByte, bool[] closedOut) {
+        int8[] out = new int8[needed];
+        int32 offset = 0;
+        while (offset < needed) {
+            int32 remaining = needed - offset;
+            try {
+                int8[] chunk = stream.read(remaining);
+                if (chunk == null || chunk.length == 0) {
+                    closedOut[0] = true;
+                    return null;
+                }
+                int32 idx = 0;
+                while (idx < chunk.length && offset < needed) {
+                    out[offset] = chunk[idx];
+                    offset = offset + 1;
+                    idx = idx + 1;
+                }
+            } catch (RuntimeException ex) {
+                if (allowTimeoutBeforeFirstByte && offset == 0 && stream.socket_id > 0) {
+                    return null;
+                }
+                closedOut[0] = true;
+                return null;
+            } catch (Exception ex) {
+                if (allowTimeoutBeforeFirstByte && offset == 0 && stream.socket_id > 0) {
+                    return null;
+                }
+                closedOut[0] = true;
+                return null;
+            }
+        }
+        return out;
+    }
+}
+
+public class SerializedPacket {
+    public PacketType type;
+    public int64 clientId;
+    public Instant sentTime;
+    public Instant recvTime;
+    public int8[] data;
+
+    public SerializedPacket(PacketType type, int64 clientId, int8[] data) {
+        this.type = type;
+        this.clientId = clientId;
+        this.sentTime = Instant::now();
+        this.recvTime = this.sentTime;
+        this.data = (data != null) ? data : new int8[0];
+    }
+
+    public SerializedPacket(PacketType type, int64 clientId, Instant sentTime, int8[] data) {
+        this.type = type;
+        this.clientId = clientId;
+        this.sentTime = (sentTime != null) ? sentTime : Instant::now();
+        this.recvTime = this.sentTime;
+        this.data = (data != null) ? data : new int8[0];
+    }
+
+    public int8[] encodeFrame() {
+        int32 payloadLen = (this.data != null) ? this.data.length : 0;
+        int32 totalLen = 4 + PacketWire::HEADER_SIZE + payloadLen;
+        int8[] frame = new int8[totalLen];
+
+        PacketWire::writeInt32BE(frame, 0, payloadLen);
+        PacketWire::writeInt32BE(frame, 4, PacketWire::packetTypeToInt(this.type));
+        PacketWire::writeInt64BE(frame, 8, this.clientId);
+        PacketWire::writeInt64BE(frame, 16, this.sentTime.to_nanoseconds());
+
+        int32 idx = 0;
+        while (idx < payloadLen) {
+            frame[24 + idx] = this.data[idx];
+            idx = idx + 1;
+        }
+        return frame;
+    }
+
+    public static SerializedPacket decodeFrame(int8[] frame) {
+        if (frame == null || frame.length < 4 + PacketWire::HEADER_SIZE) {
+            return null;
+        }
+        int32 payloadLen = PacketWire::readInt32BE(frame, 0);
+        if (payloadLen < 0 || frame.length < 4 + PacketWire::HEADER_SIZE + payloadLen) {
+            return null;
+        }
+        int32 rawType = PacketWire::readInt32BE(frame, 4);
+        if (!PacketWire::isValidPacketType(rawType)) {
+            return null;
+        }
+        int64 clientId = PacketWire::readInt64BE(frame, 8);
+        int64 sentTimeNanos = PacketWire::readInt64BE(frame, 16);
+        int8[] payload = new int8[payloadLen];
+        int32 idx = 0;
+        while (idx < payloadLen) {
+            payload[idx] = frame[24 + idx];
+            idx = idx + 1;
+        }
+        SerializedPacket packet = new SerializedPacket(
+            PacketWire::packetTypeFromInt(rawType),
+            clientId,
+            new Instant(sentTimeNanos),
+            payload
+        );
+        packet.recvTime = Instant::now();
+        return packet;
+    }
+}
+
+public abstract class Packet {
+    public int64 clientId;
+
+    public Packet() {
+        this.clientId = 0L;
+    }
+
+    public abstract PacketType packetType();
+    public abstract SerializedPacket serialize();
+    public abstract void deserialize(SerializedPacket serializedPacket);
+
+    // Instantiates the matching Packet subclass and runs deserialize() automatically.
+    public static Packet decode(SerializedPacket raw) {
+        if (raw == null) {
+            return null;
+        }
+        Packet decoded = null;
+        switch (raw.type) {
+            case PacketType::CONNECT_REQUEST:
+                decoded = new ConnectPacket(0L, false);
+                break;
+            case PacketType::CONNECT_RESPONSE:
+                decoded = new ConnectPacket(0L, true);
+                break;
+            case PacketType::DISCONNECT_REQUEST:
+                decoded = new DisconnectPacket(0L);
+                break;
+            case PacketType::PING_REQUEST:
+                decoded = new PingPacket(0L, 0L, false);
+                break;
+            case PacketType::PING_RESPONSE:
+                decoded = new PingPacket(0L, 0L, true);
+                break;
+            case PacketType::PLAYER_SYNC_PUSH:
+                decoded = new PlayerSyncPacket(0L, new int8[0]);
+                break;
+            case PacketType::ENTITY_SYNC_BATCH:
+                decoded = new EntitySyncBatchPacket();
+                break;
+            case PacketType::ENTITY_DESPAWN:
+                decoded = new EntityDespawnPacket(0L);
+                break;
+            case PacketType::COMMAND_RESPONSE:
+                decoded = new CommandResponsePacket(0L, false, 0L, "");
+                break;
+            case PacketType::ANCHOR_CREATE_REQUEST:
+                decoded = new AnchorCreateRequestPacket(0L, new Vector3(0.0f, 0.0f, 0.0f), 0.0f);
+                break;
+            case PacketType::ANCHOR_REMOVE_REQUEST:
+                decoded = new AnchorRemoveRequestPacket(0L, 0L);
+                break;
+            case PacketType::ANCHOR_SET_POSITION_REQUEST:
+                decoded = new AnchorSetPositionRequestPacket(0L, 0L, new Vector3(0.0f, 0.0f, 0.0f));
+                break;
+            case PacketType::ANCHOR_SET_RADIUS_REQUEST:
+                decoded = new AnchorSetRadiusRequestPacket(0L, 0L, 0.0f);
+                break;
+            case PacketType::ANCHOR_LIST_REQUEST:
+                decoded = new AnchorListRequestPacket(0L);
+                break;
+            case PacketType::ANCHOR_LIST_RESPONSE:
+                decoded = new AnchorListResponsePacket(0L);
+                break;
+            case PacketType::SET_SPAWN_REQUEST:
+                decoded = new SetSpawnRequestPacket(0L, new Vector3(0.0f, 0.0f, 0.0f));
+                break;
+            case PacketType::TELEPORT_PLAYER_REQUEST:
+                decoded = new TeleportPlayerRequestPacket(0L, 0L, new Vector3(0.0f, 0.0f, 0.0f));
+                break;
+            case PacketType::PLAYER_TELEPORT:
+                decoded = new PlayerTeleportPacket(0L, new Vector3(0.0f, 0.0f, 0.0f), false, 0.0f, 0.0f);
+                break;
+            case PacketType::SET_VIEW_RADIUS_REQUEST:
+                decoded = new SetViewRadiusRequestPacket(0L, 0.0f);
+                break;
+            case PacketType::SERVER_INFO_REQUEST:
+                decoded = new ServerInfoRequestPacket(0L);
+                break;
+            case PacketType::SERVER_INFO_RESPONSE:
+                decoded = new ServerInfoResponsePacket(0L);
+                break;
+            case PacketType::LIST_PLAYERS_REQUEST:
+                decoded = new ListPlayersRequestPacket(0L);
+                break;
+            case PacketType::LIST_PLAYERS_RESPONSE:
+                decoded = new ListPlayersResponsePacket(0L);
+                break;
+            case PacketType::CHAT_SEND_REQUEST:
+                decoded = new ChatMessagePacket(0L, "");
+                break;
+            case PacketType::CHAT_BROADCAST:
+                decoded = new ChatBroadcastPacket(0L, "", "");
+                break;
+            case PacketType::BLOCK_SET_REQUEST:
+                decoded = new BlockSetRequestPacket(0L, 0, 0, 0, (uint8)0);
+                break;
+            case PacketType::BLOCK_UPDATE:
+                decoded = new BlockUpdatePacket(0L, 0, 0, 0, (uint8)0);
+                break;
+            default:
+                return null;
+        }
+        decoded.deserialize(raw);
+        return decoded;
+    }
+}
+
+public class ConnectPacket extends Packet {
+    public bool isResponse;
+    public int64 playerEntityUuid;
+    public Vector3 spawnPosition;
+
+    public ConnectPacket(int64 clientId, bool isResponse) : super() {
+        this.clientId = clientId;
+        this.isResponse = isResponse;
+        this.playerEntityUuid = 0L;
+        this.spawnPosition = new Vector3(0.0f, 0.0f, 0.0f);
+    }
+
+    public ConnectPacket(int64 clientId, int64 playerEntityUuid, Vector3 spawnPosition) : super() {
+        this.clientId = clientId;
+        this.isResponse = true;
+        this.playerEntityUuid = playerEntityUuid;
+        this.spawnPosition = (spawnPosition != null) ? spawnPosition : new Vector3(0.0f, 0.0f, 0.0f);
+    }
+
+    public override PacketType packetType() {
+        if (this.isResponse) {
+            return PacketType::CONNECT_RESPONSE;
+        }
+        return PacketType::CONNECT_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        if (!this.isResponse) {
+            return new SerializedPacket(PacketType::CONNECT_REQUEST, this.clientId, new int8[0]);
+        }
+        int8[] payload = new int8[32];
+        PacketWire::writeInt64BE(payload, 0, this.playerEntityUuid);
+        EntityBytes::writeVec3(payload, 8, this.spawnPosition);
+        return new SerializedPacket(PacketType::CONNECT_RESPONSE, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.isResponse = (serializedPacket.type == PacketType::CONNECT_RESPONSE);
+        if (this.isResponse && serializedPacket.data != null && serializedPacket.data.length >= 32) {
+            this.playerEntityUuid = PacketWire::readInt64BE(serializedPacket.data, 0);
+            this.spawnPosition = EntityBytes::readVec3(serializedPacket.data, 8);
+        }
+    }
+}
+
+public class DisconnectPacket extends Packet {
+    public DisconnectPacket(int64 clientId) : super() {
+        this.clientId = clientId;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::DISCONNECT_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        return new SerializedPacket(PacketType::DISCONNECT_REQUEST, this.clientId, new int8[0]);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+    }
+}
+
+public class PingPacket extends Packet {
+    public int64 sequence;
+    public int64 sentTimeNanos;
+    public bool isResponse;
+
+    public PingPacket(int64 sequence, int64 sentTimeNanos, bool isResponse) : super() {
+        this.sequence = sequence;
+        this.sentTimeNanos = sentTimeNanos;
+        this.isResponse = isResponse;
+    }
+
+    public static PingPacket newRequest(int64 clientId, int64 sequence) {
+        PingPacket ping = new PingPacket(sequence, Instant::now().to_nanoseconds(), false);
+        ping.clientId = clientId;
+        return ping;
+    }
+
+    public PingPacket toResponse(int64 clientId) {
+        PingPacket reply = new PingPacket(this.sequence, this.sentTimeNanos, true);
+        reply.clientId = clientId;
+        return reply;
+    }
+
+    public override PacketType packetType() {
+        if (this.isResponse) {
+            return PacketType::PING_RESPONSE;
+        }
+        return PacketType::PING_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[16];
+        PacketWire::writeInt64BE(payload, 0, this.sequence);
+        PacketWire::writeInt64BE(payload, 8, this.sentTimeNanos);
+        return new SerializedPacket(this.packetType(), this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.isResponse = (serializedPacket.type == PacketType::PING_RESPONSE);
+        if (serializedPacket.data != null && serializedPacket.data.length >= 16) {
+            this.sequence = PacketWire::readInt64BE(serializedPacket.data, 0);
+            this.sentTimeNanos = PacketWire::readInt64BE(serializedPacket.data, 8);
+        }
+    }
+}
+
+// Client -> Server coalesced player state push (20 TPS).
+public class PlayerSyncPacket extends Packet {
+    public int64 entityUuid;
+    public int8[] entityData;
+
+    public PlayerSyncPacket(int64 entityUuid, int8[] entityData) : super() {
+        this.entityUuid = entityUuid;
+        this.entityData = (entityData != null) ? entityData : new int8[0];
+    }
+
+    public override PacketType packetType() {
+        return PacketType::PLAYER_SYNC_PUSH;
+    }
+
+    public override SerializedPacket serialize() {
+        int32 dataLen = this.entityData.length;
+        int8[] payload = new int8[8 + dataLen];
+        PacketWire::writeInt64BE(payload, 0, this.entityUuid);
+        int32 idx = 0;
+        while (idx < dataLen) {
+            payload[8 + idx] = this.entityData[idx];
+            idx = idx + 1;
+        }
+        return new SerializedPacket(PacketType::PLAYER_SYNC_PUSH, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 8) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.entityUuid = PacketWire::readInt64BE(serializedPacket.data, 0);
+        int32 dataLen = serializedPacket.data.length - 8;
+        int8[] data = new int8[dataLen];
+        int32 idx = 0;
+        while (idx < dataLen) {
+            data[idx] = serializedPacket.data[8 + idx];
+            idx = idx + 1;
+        }
+        this.entityData = data;
+    }
+}
+
+public class EntitySyncEntry {
+    public EntityType entityType;
+    public int64 uuid;
+    public int64 ownerClientId;
+    public int8[] data;
+
+    public EntitySyncEntry(EntityType entityType, int64 uuid, int64 ownerClientId, int8[] data) {
+        this.entityType = entityType;
+        this.uuid = uuid;
+        this.ownerClientId = ownerClientId;
+        this.data = (data != null) ? data : new int8[0];
+    }
+}
+
+// Server -> Client batch of entity snapshots inside the player's interest chunks (20 TPS).
+public class EntitySyncBatchPacket extends Packet {
+    public List<EntitySyncEntry> entries;
+
+    public EntitySyncBatchPacket() : super() {
+        this.entries = new List<EntitySyncEntry>();
+    }
+
+    public void addEntry(Entity entity) {
+        if (entity == null) {
+            return;
+        }
+        this.entries.add(new EntitySyncEntry(entity.getEntityType(), entity.uuid, entity.ownerClientId, entity.serialize()));
+    }
+
+    public override PacketType packetType() {
+        return PacketType::ENTITY_SYNC_BATCH;
+    }
+
+    public override SerializedPacket serialize() {
+        int32 totalBytes = 4;
+        int32 idx = 0;
+        while (idx < this.entries.size()) {
+            EntitySyncEntry entry = this.entries.get(idx);
+            // type(4) + uuid(8) + ownerClientId(8) + dataLen(4) + data
+            totalBytes = totalBytes + 24 + entry.data.length;
+            idx = idx + 1;
+        }
+
+        int8[] payload = new int8[totalBytes];
+        PacketWire::writeInt32BE(payload, 0, this.entries.size());
+        int32 offset = 4;
+        idx = 0;
+        while (idx < this.entries.size()) {
+            EntitySyncEntry entry = this.entries.get(idx);
+            PacketWire::writeInt32BE(payload, offset, EntityBytes::entityTypeToInt(entry.entityType));
+            PacketWire::writeInt64BE(payload, offset + 4, entry.uuid);
+            PacketWire::writeInt64BE(payload, offset + 12, entry.ownerClientId);
+            PacketWire::writeInt32BE(payload, offset + 20, entry.data.length);
+            offset = offset + 24;
+            int32 bi = 0;
+            while (bi < entry.data.length) {
+                payload[offset + bi] = entry.data[bi];
+                bi = bi + 1;
+            }
+            offset = offset + entry.data.length;
+            idx = idx + 1;
+        }
+        return new SerializedPacket(PacketType::ENTITY_SYNC_BATCH, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        this.entries = new List<EntitySyncEntry>();
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 4) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        int8[] payload = serializedPacket.data;
+        int32 count = PacketWire::readInt32BE(payload, 0);
+        int32 offset = 4;
+        int32 idx = 0;
+        while (idx < count && offset + 24 <= payload.length) {
+            int32 rawType = PacketWire::readInt32BE(payload, offset);
+            int64 uuid = PacketWire::readInt64BE(payload, offset + 4);
+            int64 ownerId = PacketWire::readInt64BE(payload, offset + 12);
+            int32 dataLen = PacketWire::readInt32BE(payload, offset + 20);
+            offset = offset + 24;
+            if (dataLen < 0 || offset + dataLen > payload.length) {
+                break;
+            }
+            int8[] data = new int8[dataLen];
+            int32 bi = 0;
+            while (bi < dataLen) {
+                data[bi] = payload[offset + bi];
+                bi = bi + 1;
+            }
+            offset = offset + dataLen;
+            this.entries.add(new EntitySyncEntry(EntityBytes::entityTypeFromInt(rawType), uuid, ownerId, data));
+            idx = idx + 1;
+        }
+    }
+}
+
+public class EntityDespawnPacket extends Packet {
+    public int64 entityUuid;
+
+    public EntityDespawnPacket(int64 entityUuid) : super() {
+        this.entityUuid = entityUuid;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::ENTITY_DESPAWN;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[8];
+        PacketWire::writeInt64BE(payload, 0, this.entityUuid);
+        return new SerializedPacket(PacketType::ENTITY_DESPAWN, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 8) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.entityUuid = PacketWire::readInt64BE(serializedPacket.data, 0);
+    }
+}
+
+// Server -> Client generic acknowledgement/error for command & request packets.
+public class CommandResponsePacket extends Packet {
+    public int64 requestId;
+    public bool ok;
+    public int64 resultId;
+    public string message;
+
+    public CommandResponsePacket(int64 requestId, bool ok, int64 resultId, string message) : super() {
+        this.requestId = requestId;
+        this.ok = ok;
+        this.resultId = resultId;
+        this.message = (message != null) ? message : "";
+    }
+
+    public override PacketType packetType() {
+        return PacketType::COMMAND_RESPONSE;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] msgBytes = PacketWire::stringToBytes(this.message);
+        int8[] payload = new int8[21 + msgBytes.length];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        payload[8] = (int8)(this.ok ? 1 : 0);
+        PacketWire::writeInt64BE(payload, 9, this.resultId);
+        PacketWire::writeStringBytes(payload, 17, msgBytes);
+        return new SerializedPacket(PacketType::COMMAND_RESPONSE, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 21) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+        this.ok = (serializedPacket.data[8] != (int8)0);
+        this.resultId = PacketWire::readInt64BE(serializedPacket.data, 9);
+        this.message = PacketWire::readString(serializedPacket.data, 17);
+    }
+}
+
+// Client -> Server: create a new server-side ChunkAnchor at (position, radius).
+public class AnchorCreateRequestPacket extends Packet {
+    public int64 requestId;
+    public Vector3 position;
+    public float32 radius;
+
+    public AnchorCreateRequestPacket(int64 requestId, Vector3 position, float32 radius) : super() {
+        this.requestId = requestId;
+        this.position = (position != null) ? position : new Vector3(0.0f, 0.0f, 0.0f);
+        this.radius = radius;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::ANCHOR_CREATE_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[40];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        EntityBytes::writeVec3(payload, 8, this.position);
+        EntityBytes::writeFixed32(payload, 32, this.radius);
+        return new SerializedPacket(PacketType::ANCHOR_CREATE_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 40) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+        this.position = EntityBytes::readVec3(serializedPacket.data, 8);
+        this.radius = EntityBytes::readFixed32(serializedPacket.data, 32);
+    }
+}
+
+// Client -> Server: remove a ChunkAnchor by id.
+public class AnchorRemoveRequestPacket extends Packet {
+    public int64 requestId;
+    public int64 anchorId;
+
+    public AnchorRemoveRequestPacket(int64 requestId, int64 anchorId) : super() {
+        this.requestId = requestId;
+        this.anchorId = anchorId;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::ANCHOR_REMOVE_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[16];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        PacketWire::writeInt64BE(payload, 8, this.anchorId);
+        return new SerializedPacket(PacketType::ANCHOR_REMOVE_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 16) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+        this.anchorId = PacketWire::readInt64BE(serializedPacket.data, 8);
+    }
+}
+
+// Client -> Server: move an existing ChunkAnchor to a new world position.
+public class AnchorSetPositionRequestPacket extends Packet {
+    public int64 requestId;
+    public int64 anchorId;
+    public Vector3 position;
+
+    public AnchorSetPositionRequestPacket(int64 requestId, int64 anchorId, Vector3 position) : super() {
+        this.requestId = requestId;
+        this.anchorId = anchorId;
+        this.position = (position != null) ? position : new Vector3(0.0f, 0.0f, 0.0f);
+    }
+
+    public override PacketType packetType() {
+        return PacketType::ANCHOR_SET_POSITION_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[40];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        PacketWire::writeInt64BE(payload, 8, this.anchorId);
+        EntityBytes::writeVec3(payload, 16, this.position);
+        return new SerializedPacket(PacketType::ANCHOR_SET_POSITION_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 40) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+        this.anchorId = PacketWire::readInt64BE(serializedPacket.data, 8);
+        this.position = EntityBytes::readVec3(serializedPacket.data, 16);
+    }
+}
+
+// Client -> Server: update the radius of an existing ChunkAnchor.
+public class AnchorSetRadiusRequestPacket extends Packet {
+    public int64 requestId;
+    public int64 anchorId;
+    public float32 radius;
+
+    public AnchorSetRadiusRequestPacket(int64 requestId, int64 anchorId, float32 radius) : super() {
+        this.requestId = requestId;
+        this.anchorId = anchorId;
+        this.radius = radius;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::ANCHOR_SET_RADIUS_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[24];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        PacketWire::writeInt64BE(payload, 8, this.anchorId);
+        EntityBytes::writeFixed32(payload, 16, this.radius);
+        return new SerializedPacket(PacketType::ANCHOR_SET_RADIUS_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 24) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+        this.anchorId = PacketWire::readInt64BE(serializedPacket.data, 8);
+        this.radius = EntityBytes::readFixed32(serializedPacket.data, 16);
+    }
+}
+
+// Client -> Server: request list of all active anchors.
+public class AnchorListRequestPacket extends Packet {
+    public int64 requestId;
+
+    public AnchorListRequestPacket(int64 requestId) : super() {
+        this.requestId = requestId;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::ANCHOR_LIST_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[8];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        return new SerializedPacket(PacketType::ANCHOR_LIST_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 8) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+    }
+}
+
+public class AnchorInfoEntry {
+    public int64 id;
+    public Vector3 position;
+    public float32 radius;
+
+    public AnchorInfoEntry(int64 id, Vector3 position, float32 radius) {
+        this.id = id;
+        this.position = (position != null) ? position : new Vector3(0.0f, 0.0f, 0.0f);
+        this.radius = radius;
+    }
+}
+
+// Server -> Client: list of active ChunkAnchors on the server.
+public class AnchorListResponsePacket extends Packet {
+    public int64 requestId;
+    public List<AnchorInfoEntry> anchors;
+
+    public AnchorListResponsePacket(int64 requestId) : super() {
+        this.requestId = requestId;
+        this.anchors = new List<AnchorInfoEntry>();
+    }
+
+    public void addAnchor(int64 id, Vector3 position, float32 radius) {
+        this.anchors.add(new AnchorInfoEntry(id, position, radius));
+    }
+
+    public override PacketType packetType() {
+        return PacketType::ANCHOR_LIST_RESPONSE;
+    }
+
+    public override SerializedPacket serialize() {
+        int32 count = this.anchors.size();
+        // requestId(8) + count(4) + count * (id(8) + pos(24) + radius(8))
+        int8[] payload = new int8[12 + (count * 40)];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        PacketWire::writeInt32BE(payload, 8, count);
+        int32 offset = 12;
+        int32 idx = 0;
+        while (idx < count) {
+            AnchorInfoEntry entry = this.anchors.get(idx);
+            PacketWire::writeInt64BE(payload, offset, entry.id);
+            EntityBytes::writeVec3(payload, offset + 8, entry.position);
+            EntityBytes::writeFixed32(payload, offset + 32, entry.radius);
+            offset = offset + 40;
+            idx = idx + 1;
+        }
+        return new SerializedPacket(PacketType::ANCHOR_LIST_RESPONSE, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        this.anchors = new List<AnchorInfoEntry>();
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 12) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        int8[] payload = serializedPacket.data;
+        this.requestId = PacketWire::readInt64BE(payload, 0);
+        int32 count = PacketWire::readInt32BE(payload, 8);
+        int32 offset = 12;
+        int32 idx = 0;
+        while (idx < count && offset + 40 <= payload.length) {
+            int64 id = PacketWire::readInt64BE(payload, offset);
+            Vector3 pos = EntityBytes::readVec3(payload, offset + 8);
+            float32 rad = EntityBytes::readFixed32(payload, offset + 32);
+            this.anchors.add(new AnchorInfoEntry(id, pos, rad));
+            offset = offset + 40;
+            idx = idx + 1;
+        }
+    }
+}
+
+// Client -> Server: update the world spawn position (and move the server spawn anchor).
+public class SetSpawnRequestPacket extends Packet {
+    public int64 requestId;
+    public Vector3 position;
+
+    public SetSpawnRequestPacket(int64 requestId, Vector3 position) : super() {
+        this.requestId = requestId;
+        this.position = (position != null) ? position : new Vector3(0.0f, 0.0f, 0.0f);
+    }
+
+    public override PacketType packetType() {
+        return PacketType::SET_SPAWN_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[32];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        EntityBytes::writeVec3(payload, 8, this.position);
+        return new SerializedPacket(PacketType::SET_SPAWN_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 32) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+        this.position = EntityBytes::readVec3(serializedPacket.data, 8);
+    }
+}
+
+// Client -> Server: teleport a player (targetEntityUuid == 0L means requester's own player).
+public class TeleportPlayerRequestPacket extends Packet {
+    public int64 requestId;
+    public int64 targetEntityUuid;
+    public Vector3 position;
+    public bool hasOrientation;
+    public float32 yaw;
+    public float32 pitch;
+
+    public TeleportPlayerRequestPacket(int64 requestId, int64 targetEntityUuid, Vector3 position) : super() {
+        this.requestId = requestId;
+        this.targetEntityUuid = targetEntityUuid;
+        this.position = (position != null) ? position : new Vector3(0.0f, 0.0f, 0.0f);
+        this.hasOrientation = false;
+        this.yaw = 0.0f;
+        this.pitch = 0.0f;
+    }
+
+    public TeleportPlayerRequestPacket(
+        int64 requestId,
+        int64 targetEntityUuid,
+        Vector3 position,
+        float32 yaw,
+        float32 pitch
+    ) : super() {
+        this.requestId = requestId;
+        this.targetEntityUuid = targetEntityUuid;
+        this.position = (position != null) ? position : new Vector3(0.0f, 0.0f, 0.0f);
+        this.hasOrientation = true;
+        this.yaw = yaw;
+        this.pitch = pitch;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::TELEPORT_PLAYER_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        // requestId(8) + targetUuid(8) + pos(24) + hasOri(1) + yaw(8) + pitch(8)
+        int8[] payload = new int8[57];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        PacketWire::writeInt64BE(payload, 8, this.targetEntityUuid);
+        EntityBytes::writeVec3(payload, 16, this.position);
+        payload[40] = (int8)(this.hasOrientation ? 1 : 0);
+        EntityBytes::writeFixed32(payload, 41, this.yaw);
+        EntityBytes::writeFixed32(payload, 49, this.pitch);
+        return new SerializedPacket(PacketType::TELEPORT_PLAYER_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 57) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+        this.targetEntityUuid = PacketWire::readInt64BE(serializedPacket.data, 8);
+        this.position = EntityBytes::readVec3(serializedPacket.data, 16);
+        this.hasOrientation = (serializedPacket.data[40] != (int8)0);
+        this.yaw = EntityBytes::readFixed32(serializedPacket.data, 41);
+        this.pitch = EntityBytes::readFixed32(serializedPacket.data, 49);
+    }
+}
+
+// Server -> Client: authoritative teleport directive sent to the teleported player's client.
+public class PlayerTeleportPacket extends Packet {
+    public int64 entityUuid;
+    public Vector3 position;
+    public bool hasOrientation;
+    public float32 yaw;
+    public float32 pitch;
+
+    public PlayerTeleportPacket(
+        int64 entityUuid,
+        Vector3 position,
+        bool hasOrientation,
+        float32 yaw,
+        float32 pitch
+    ) : super() {
+        this.entityUuid = entityUuid;
+        this.position = (position != null) ? position : new Vector3(0.0f, 0.0f, 0.0f);
+        this.hasOrientation = hasOrientation;
+        this.yaw = yaw;
+        this.pitch = pitch;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::PLAYER_TELEPORT;
+    }
+
+    public override SerializedPacket serialize() {
+        // entityUuid(8) + pos(24) + hasOri(1) + yaw(8) + pitch(8)
+        int8[] payload = new int8[49];
+        PacketWire::writeInt64BE(payload, 0, this.entityUuid);
+        EntityBytes::writeVec3(payload, 8, this.position);
+        payload[32] = (int8)(this.hasOrientation ? 1 : 0);
+        EntityBytes::writeFixed32(payload, 33, this.yaw);
+        EntityBytes::writeFixed32(payload, 41, this.pitch);
+        return new SerializedPacket(PacketType::PLAYER_TELEPORT, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 49) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.entityUuid = PacketWire::readInt64BE(serializedPacket.data, 0);
+        this.position = EntityBytes::readVec3(serializedPacket.data, 8);
+        this.hasOrientation = (serializedPacket.data[32] != (int8)0);
+        this.yaw = EntityBytes::readFixed32(serializedPacket.data, 33);
+        this.pitch = EntityBytes::readFixed32(serializedPacket.data, 41);
+    }
+}
+
+// Client -> Server: adjust the requesting client's interest/anchor view radius.
+public class SetViewRadiusRequestPacket extends Packet {
+    public int64 requestId;
+    public float32 radius;
+
+    public SetViewRadiusRequestPacket(int64 requestId, float32 radius) : super() {
+        this.requestId = requestId;
+        this.radius = radius;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::SET_VIEW_RADIUS_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[16];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        EntityBytes::writeFixed32(payload, 8, this.radius);
+        return new SerializedPacket(PacketType::SET_VIEW_RADIUS_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 16) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+        this.radius = EntityBytes::readFixed32(serializedPacket.data, 8);
+    }
+}
+
+// Client -> Server: request server snapshot info (spawn, counts, TPS).
+public class ServerInfoRequestPacket extends Packet {
+    public int64 requestId;
+
+    public ServerInfoRequestPacket(int64 requestId) : super() {
+        this.requestId = requestId;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::SERVER_INFO_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[8];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        return new SerializedPacket(PacketType::SERVER_INFO_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 8) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+    }
+}
+
+// Server -> Client: server snapshot info.
+public class ServerInfoResponsePacket extends Packet {
+    public int64 requestId;
+    public Vector3 spawnPosition;
+    public int64 spawnAnchorId;
+    public int32 clientCount;
+    public int32 loadedChunks;
+    public int32 anchorCount;
+    public int32 entityCount;
+    public int32 tickRateTps;
+
+    public ServerInfoResponsePacket(int64 requestId) : super() {
+        this.requestId = requestId;
+        this.spawnPosition = new Vector3(0.0f, 0.0f, 0.0f);
+        this.spawnAnchorId = 0L;
+        this.clientCount = 0;
+        this.loadedChunks = 0;
+        this.anchorCount = 0;
+        this.entityCount = 0;
+        this.tickRateTps = Server::TICK_RATE_TPS;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::SERVER_INFO_RESPONSE;
+    }
+
+    public override SerializedPacket serialize() {
+        // requestId(8) + spawnPos(24) + spawnAnchorId(8) + 5 * int32(20)
+        int8[] payload = new int8[60];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        EntityBytes::writeVec3(payload, 8, this.spawnPosition);
+        PacketWire::writeInt64BE(payload, 32, this.spawnAnchorId);
+        PacketWire::writeInt32BE(payload, 40, this.clientCount);
+        PacketWire::writeInt32BE(payload, 44, this.loadedChunks);
+        PacketWire::writeInt32BE(payload, 48, this.anchorCount);
+        PacketWire::writeInt32BE(payload, 52, this.entityCount);
+        PacketWire::writeInt32BE(payload, 56, this.tickRateTps);
+        return new SerializedPacket(PacketType::SERVER_INFO_RESPONSE, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 60) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        int8[] payload = serializedPacket.data;
+        this.requestId = PacketWire::readInt64BE(payload, 0);
+        this.spawnPosition = EntityBytes::readVec3(payload, 8);
+        this.spawnAnchorId = PacketWire::readInt64BE(payload, 32);
+        this.clientCount = PacketWire::readInt32BE(payload, 40);
+        this.loadedChunks = PacketWire::readInt32BE(payload, 44);
+        this.anchorCount = PacketWire::readInt32BE(payload, 48);
+        this.entityCount = PacketWire::readInt32BE(payload, 52);
+        this.tickRateTps = PacketWire::readInt32BE(payload, 56);
+    }
+}
+
+// Client -> Server: request list of connected players.
+public class ListPlayersRequestPacket extends Packet {
+    public int64 requestId;
+
+    public ListPlayersRequestPacket(int64 requestId) : super() {
+        this.requestId = requestId;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::LIST_PLAYERS_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] payload = new int8[8];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        return new SerializedPacket(PacketType::LIST_PLAYERS_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 8) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+    }
+}
+
+public class PlayerInfoEntry {
+    public int64 clientId;
+    public int64 entityUuid;
+    public Vector3 position;
+    public float32 viewRadius;
+
+    public PlayerInfoEntry(int64 clientId, int64 entityUuid, Vector3 position, float32 viewRadius) {
+        this.clientId = clientId;
+        this.entityUuid = entityUuid;
+        this.position = (position != null) ? position : new Vector3(0.0f, 0.0f, 0.0f);
+        this.viewRadius = viewRadius;
+    }
+}
+
+// Server -> Client: connected players snapshot.
+public class ListPlayersResponsePacket extends Packet {
+    public int64 requestId;
+    public List<PlayerInfoEntry> players;
+
+    public ListPlayersResponsePacket(int64 requestId) : super() {
+        this.requestId = requestId;
+        this.players = new List<PlayerInfoEntry>();
+    }
+
+    public void addPlayer(int64 clientId, int64 entityUuid, Vector3 position, float32 viewRadius) {
+        this.players.add(new PlayerInfoEntry(clientId, entityUuid, position, viewRadius));
+    }
+
+    public override PacketType packetType() {
+        return PacketType::LIST_PLAYERS_RESPONSE;
+    }
+
+    public override SerializedPacket serialize() {
+        int32 count = this.players.size();
+        // requestId(8) + count(4) + count * (clientId(8) + entityUuid(8) + pos(24) + viewRadius(8))
+        int8[] payload = new int8[12 + (count * 48)];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        PacketWire::writeInt32BE(payload, 8, count);
+        int32 offset = 12;
+        int32 idx = 0;
+        while (idx < count) {
+            PlayerInfoEntry entry = this.players.get(idx);
+            PacketWire::writeInt64BE(payload, offset, entry.clientId);
+            PacketWire::writeInt64BE(payload, offset + 8, entry.entityUuid);
+            EntityBytes::writeVec3(payload, offset + 16, entry.position);
+            EntityBytes::writeFixed32(payload, offset + 40, entry.viewRadius);
+            offset = offset + 48;
+            idx = idx + 1;
+        }
+        return new SerializedPacket(PacketType::LIST_PLAYERS_RESPONSE, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        this.players = new List<PlayerInfoEntry>();
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 12) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        int8[] payload = serializedPacket.data;
+        this.requestId = PacketWire::readInt64BE(payload, 0);
+        int32 count = PacketWire::readInt32BE(payload, 8);
+        int32 offset = 12;
+        int32 idx = 0;
+        while (idx < count && offset + 48 <= payload.length) {
+            int64 cid = PacketWire::readInt64BE(payload, offset);
+            int64 uuid = PacketWire::readInt64BE(payload, offset + 8);
+            Vector3 pos = EntityBytes::readVec3(payload, offset + 16);
+            float32 rad = EntityBytes::readFixed32(payload, offset + 40);
+            this.players.add(new PlayerInfoEntry(cid, uuid, pos, rad));
+            offset = offset + 48;
+            idx = idx + 1;
+        }
+    }
+}
+
+// Client -> Server: send a plain chat message to be broadcast to all connected clients.
+public class ChatMessagePacket extends Packet {
+    public int64 requestId;
+    public string message;
+
+    public ChatMessagePacket(int64 requestId, string message) : super() {
+        this.requestId = requestId;
+        this.message = (message != null) ? message : "";
+    }
+
+    public override PacketType packetType() {
+        return PacketType::CHAT_SEND_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] msgBytes = PacketWire::stringToBytes(this.message);
+        int8[] payload = new int8[12 + msgBytes.length];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        PacketWire::writeStringBytes(payload, 8, msgBytes);
+        return new SerializedPacket(PacketType::CHAT_SEND_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 12) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        this.requestId = PacketWire::readInt64BE(serializedPacket.data, 0);
+        this.message = PacketWire::readString(serializedPacket.data, 8);
+    }
+}
+
+// Server -> Client: broadcast chat or system message.
+public class ChatBroadcastPacket extends Packet {
+    public int64 senderClientId;
+    public string senderName;
+    public string message;
+
+    public ChatBroadcastPacket(int64 senderClientId, string senderName, string message) : super() {
+        this.senderClientId = senderClientId;
+        this.senderName = (senderName != null) ? senderName : "";
+        this.message = (message != null) ? message : "";
+    }
+
+    public override PacketType packetType() {
+        return PacketType::CHAT_BROADCAST;
+    }
+
+    public override SerializedPacket serialize() {
+        int8[] nameBytes = PacketWire::stringToBytes(this.senderName);
+        int8[] msgBytes = PacketWire::stringToBytes(this.message);
+        // senderClientId(8) + nameLen(4) + nameBytes + msgLen(4) + msgBytes
+        int8[] payload = new int8[16 + nameBytes.length + msgBytes.length];
+        PacketWire::writeInt64BE(payload, 0, this.senderClientId);
+        PacketWire::writeStringBytes(payload, 8, nameBytes);
+        PacketWire::writeStringBytes(payload, 12 + nameBytes.length, msgBytes);
+        return new SerializedPacket(PacketType::CHAT_BROADCAST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 16) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        int8[] payload = serializedPacket.data;
+        this.senderClientId = PacketWire::readInt64BE(payload, 0);
+        int32 nameLen = PacketWire::readInt32BE(payload, 8);
+        if (nameLen < 0 || 16 + nameLen > payload.length) {
+            return;
+        }
+        this.senderName = PacketWire::readString(payload, 8);
+        this.message = PacketWire::readString(payload, 12 + nameLen);
+    }
+}
+
+// Client -> Server: request setting a single voxel (blockId == 0 removes the block).
+public class BlockSetRequestPacket extends Packet {
+    public int64 requestId;
+    public int32 bx;
+    public int32 by;
+    public int32 bz;
+    public uint8 blockId;
+
+    public BlockSetRequestPacket(int64 requestId, int32 bx, int32 by, int32 bz, uint8 blockId) : super() {
+        this.requestId = requestId;
+        this.bx = bx;
+        this.by = by;
+        this.bz = bz;
+        this.blockId = blockId;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::BLOCK_SET_REQUEST;
+    }
+
+    public override SerializedPacket serialize() {
+        // requestId(8) + bx(4) + by(4) + bz(4) + blockId(1)
+        int8[] payload = new int8[21];
+        PacketWire::writeInt64BE(payload, 0, this.requestId);
+        PacketWire::writeInt32BE(payload, 8, this.bx);
+        PacketWire::writeInt32BE(payload, 12, this.by);
+        PacketWire::writeInt32BE(payload, 16, this.bz);
+        payload[20] = (int8)this.blockId;
+        return new SerializedPacket(PacketType::BLOCK_SET_REQUEST, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 21) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        int8[] payload = serializedPacket.data;
+        this.requestId = PacketWire::readInt64BE(payload, 0);
+        this.bx = PacketWire::readInt32BE(payload, 8);
+        this.by = PacketWire::readInt32BE(payload, 12);
+        this.bz = PacketWire::readInt32BE(payload, 16);
+        this.blockId = (uint8)payload[20];
+    }
+}
+
+// Server -> Client: block change broadcast to clients whose anchor radius covers the chunk.
+public class BlockUpdatePacket extends Packet {
+    public int64 sourceClientId;
+    public int32 bx;
+    public int32 by;
+    public int32 bz;
+    public uint8 blockId;
+
+    public BlockUpdatePacket(int64 sourceClientId, int32 bx, int32 by, int32 bz, uint8 blockId) : super() {
+        this.sourceClientId = sourceClientId;
+        this.bx = bx;
+        this.by = by;
+        this.bz = bz;
+        this.blockId = blockId;
+    }
+
+    public override PacketType packetType() {
+        return PacketType::BLOCK_UPDATE;
+    }
+
+    public override SerializedPacket serialize() {
+        // sourceClientId(8) + bx(4) + by(4) + bz(4) + blockId(1)
+        int8[] payload = new int8[21];
+        PacketWire::writeInt64BE(payload, 0, this.sourceClientId);
+        PacketWire::writeInt32BE(payload, 8, this.bx);
+        PacketWire::writeInt32BE(payload, 12, this.by);
+        PacketWire::writeInt32BE(payload, 16, this.bz);
+        payload[20] = (int8)this.blockId;
+        return new SerializedPacket(PacketType::BLOCK_UPDATE, this.clientId, payload);
+    }
+
+    public override void deserialize(SerializedPacket serializedPacket) {
+        if (serializedPacket == null || serializedPacket.data == null || serializedPacket.data.length < 21) {
+            return;
+        }
+        this.clientId = serializedPacket.clientId;
+        int8[] payload = serializedPacket.data;
+        this.sourceClientId = PacketWire::readInt64BE(payload, 0);
+        this.bx = PacketWire::readInt32BE(payload, 8);
+        this.by = PacketWire::readInt32BE(payload, 12);
+        this.bz = PacketWire::readInt32BE(payload, 16);
+        this.blockId = (uint8)payload[20];
+    }
+}

@@ -13,11 +13,15 @@ profiles:
     - host
     dependencies:
       raylib:
-        version: "6.2.0"
+        version: "6.3.0"
         profile: release
       solix:
-        version: "2.5.0"
+        version: "4.0.0"
         profile: release
+      solix_cli:
+        version: "0.1.0"
+        profile: release
+        github: "Jehudme/solix-cli"
   release:
     entrypoint: Main::main
     optimization_level: 3
@@ -27,11 +31,15 @@ profiles:
     - all
     dependencies:
       raylib:
-        version: "6.2.0"
+        version: "6.3.0"
         profile: release
       solix:
-        version: "2.5.0"
+        version: "4.0.0"
         profile: release
+      solix_cli:
+        version: "0.1.0"
+        profile: release
+        github: "Jehudme/solix-cli"
   test:
     entrypoint: TestRunner::test
     optimization_level: 0
@@ -42,8 +50,12 @@ profiles:
     - host
     dependencies:
       raylib:
-        version: "6.2.0"
+        version: "6.3.0"
         profile: release
       solix:
-        version: "2.5.0"
+        version: "4.0.0"
         profile: release
+      solix_cli:
+        version: "0.1.0"
+        profile: release
+        github: "Jehudme/solix-cli"

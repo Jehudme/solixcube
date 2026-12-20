@@ -1,6 +1,9 @@
 package solixcube;
 import raylib.*;
 import solix.collections.HashMap;
+import solix.io.File;
+import solix.io.Resource;
+import solix.core.Exception;
 
 const float32 ATLAS_WIDTH = 1152.0f;
 const float32 ATLAS_HEIGHT = 1280.0f;
@@ -123,7 +126,17 @@ class BlockAtlas {
             return;
         }
         BlockAtlas::infos = new HashMap<int32, BlockInfo>();
-        BlockAtlas::texture = LoadTexture("resources/textures/spritesheet_tiles.png");
+        int8[] raw_bytes = File::read_all_bytes(Resource::get_path("textures/spritesheet_tiles.png").data);
+        uint8[] atlas_bytes = new uint8[raw_bytes.length];
+        for (int32 i = 0; i < raw_bytes.length; i = i + 1) {
+            atlas_bytes[i] = (uint8)raw_bytes[i];
+        }
+        Image atlas_image = LoadImageFromMemory(".png", atlas_bytes, (int32)atlas_bytes.length);
+        BlockAtlas::texture = LoadTextureFromImage(atlas_image);
+        UnloadImage(atlas_image);
+        if (BlockAtlas::texture.id == (uint32)0) {
+            throw new Exception("Failed to load block atlas texture from memory");
+        }
         BlockAtlas::chunk_material = LoadMaterialDefault();
         SetMaterialTexture(
             BlockAtlas::chunk_material,

@@ -1,0 +1,598 @@
+package solixcube;
+
+import raylib.*;
+import solix.collections.List;
+import solix.core.String;
+import solix_cli.*;
+
+public class TerminalLine {
+    public string text;
+    public Color color;
+    public float64 timestamp;
+
+    public TerminalLine(string text, Color color, float64 timestamp) {
+        this.text = (text != null) ? text : "";
+        this.color = color;
+        this.timestamp = timestamp;
+    }
+}
+
+// Static bridge used by solix_cli plain function-pointer command handlers.
+public class TerminalDispatchBridge {
+    public static Client activeClient = null;
+    public static TerminalOverlay activeTerminal = null;
+    public static MyPlayer activePlayer = null;
+    public static int64 nextReqId = 1L;
+
+    public static int64 allocReqId() {
+        int64 id = TerminalDispatchBridge::nextReqId;
+        TerminalDispatchBridge::nextReqId = TerminalDispatchBridge::nextReqId + 1L;
+        return id;
+    }
+
+    public static bool sendOrFail(CommandContext ctx, Packet pkt, string description) {
+        if (TerminalDispatchBridge::activeClient == null || !TerminalDispatchBridge::activeClient.isConnected()) {
+            ctx.reply_error("Not connected to a server");
+            return false;
+        }
+        bool sent = TerminalDispatchBridge::activeClient.send(pkt);
+        if (!sent) {
+            ctx.reply_error("Failed to send " + description);
+            return false;
+        }
+        return true;
+    }
+
+    public static void handleAnchorCreate(CommandContext ctx) {
+        float32 x = (float32)ctx.get_float("x");
+        float32 y = (float32)ctx.get_float("y");
+        float32 z = (float32)ctx.get_float("z");
+        float32 radius = (float32)ctx.get_float("radius");
+        int64 reqId = TerminalDispatchBridge::allocReqId();
+        AnchorCreateRequestPacket pkt = new AnchorCreateRequestPacket(reqId, new Vector3(x, y, z), radius);
+        if (TerminalDispatchBridge::sendOrFail(ctx, pkt, "anchor create request")) {
+            ctx.reply("Requested anchor at (" + x + ", " + y + ", " + z + ") r=" + radius);
+        }
+    }
+
+    public static void handleAnchorRemove(CommandContext ctx) {
+        int64 id = ctx.get_long("id");
+        int64 reqId = TerminalDispatchBridge::allocReqId();
+        AnchorRemoveRequestPacket pkt = new AnchorRemoveRequestPacket(reqId, id);
+        if (TerminalDispatchBridge::sendOrFail(ctx, pkt, "anchor remove request")) {
+            ctx.reply("Requested removing anchor #" + id);
+        }
+    }
+
+    public static void handleAnchorMove(CommandContext ctx) {
+        int64 id = ctx.get_long("id");
+        float32 x = (float32)ctx.get_float("x");
+        float32 y = (float32)ctx.get_float("y");
+        float32 z = (float32)ctx.get_float("z");
+        int64 reqId = TerminalDispatchBridge::allocReqId();
+        AnchorSetPositionRequestPacket pkt = new AnchorSetPositionRequestPacket(reqId, id, new Vector3(x, y, z));
+        if (TerminalDispatchBridge::sendOrFail(ctx, pkt, "anchor move request")) {
+            ctx.reply("Requested moving anchor #" + id + " to (" + x + ", " + y + ", " + z + ")");
+        }
+    }
+
+    public static void handleAnchorRadius(CommandContext ctx) {
+        int64 id = ctx.get_long("id");
+        float32 radius = (float32)ctx.get_float("radius");
+        int64 reqId = TerminalDispatchBridge::allocReqId();
+        AnchorSetRadiusRequestPacket pkt = new AnchorSetRadiusRequestPacket(reqId, id, radius);
+        if (TerminalDispatchBridge::sendOrFail(ctx, pkt, "anchor radius request")) {
+            ctx.reply("Requested anchor #" + id + " radius=" + radius);
+        }
+    }
+
+    public static void handleAnchorList(CommandContext ctx) {
+        int64 reqId = TerminalDispatchBridge::allocReqId();
+        TerminalDispatchBridge::sendOrFail(ctx, new AnchorListRequestPacket(reqId), "anchor list request");
+    }
+
+    public static void handleSetSpawn(CommandContext ctx) {
+        float32 x = (float32)ctx.get_float("x");
+        float32 y = (float32)ctx.get_float("y");
+        float32 z = (float32)ctx.get_float("z");
+        int64 reqId = TerminalDispatchBridge::allocReqId();
+        SetSpawnRequestPacket pkt = new SetSpawnRequestPacket(reqId, new Vector3(x, y, z));
+        if (TerminalDispatchBridge::sendOrFail(ctx, pkt, "set spawn request")) {
+            ctx.reply("Requested spawn=(" + x + ", " + y + ", " + z + ")");
+        }
+    }
+
+    public static void handleTeleport(CommandContext ctx) {
+        float32 x = (float32)ctx.get_float("x");
+        float32 y = (float32)ctx.get_float("y");
+        float32 z = (float32)ctx.get_float("z");
+        int64 targetUuid = ctx.get_long("target");
+        bool hasOri = ctx.has("yaw") || ctx.has("pitch");
+        float32 yaw = (float32)ctx.get_float("yaw");
+        float32 pitch = (float32)ctx.get_float("pitch");
+        int64 reqId = TerminalDispatchBridge::allocReqId();
+        TeleportPlayerRequestPacket pkt = hasOri
+            ? new TeleportPlayerRequestPacket(reqId, targetUuid, new Vector3(x, y, z), yaw, pitch)
+            : new TeleportPlayerRequestPacket(reqId, targetUuid, new Vector3(x, y, z));
+        if (TerminalDispatchBridge::sendOrFail(ctx, pkt, "teleport request")) {
+            ctx.reply("Requested teleport to (" + x + ", " + y + ", " + z + ")");
+        }
+    }
+
+    public static void handleSetViewRadius(CommandContext ctx) {
+        float32 radius = (float32)ctx.get_float("radius");
+        int64 reqId = TerminalDispatchBridge::allocReqId();
+        SetViewRadiusRequestPacket pkt = new SetViewRadiusRequestPacket(reqId, radius);
+        if (TerminalDispatchBridge::sendOrFail(ctx, pkt, "view radius request")) {
+            ctx.reply("Requested view radius=" + radius);
+        }
+    }
+
+    public static void handleInfo(CommandContext ctx) {
+        int64 reqId = TerminalDispatchBridge::allocReqId();
+        TerminalDispatchBridge::sendOrFail(ctx, new ServerInfoRequestPacket(reqId), "server info request");
+    }
+
+    public static void handlePlayers(CommandContext ctx) {
+        int64 reqId = TerminalDispatchBridge::allocReqId();
+        TerminalDispatchBridge::sendOrFail(ctx, new ListPlayersRequestPacket(reqId), "list players request");
+    }
+
+    public static void handlePing(CommandContext ctx) {
+        if (TerminalDispatchBridge::activeClient == null || !TerminalDispatchBridge::activeClient.isConnected()) {
+            ctx.reply_error("Not connected to a server");
+            return;
+        }
+        TerminalDispatchBridge::activeClient.sendPing();
+        ctx.reply("Ping sent");
+    }
+
+    public static void handleClear(CommandContext ctx) {
+        if (TerminalDispatchBridge::activeTerminal != null) {
+            TerminalDispatchBridge::activeTerminal.clearMessages();
+        }
+    }
+
+    public static void handleFly(CommandContext ctx) {
+        if (TerminalDispatchBridge::activePlayer == null) {
+            ctx.reply_error("No active player");
+            return;
+        }
+        string mode = ctx.get_string("mode");
+        bool nextFly = !TerminalDispatchBridge::activePlayer.flyMode;
+        if (mode == "on") {
+            nextFly = true;
+        } else if (mode == "off") {
+            nextFly = false;
+        }
+        TerminalDispatchBridge::activePlayer.setFlyMode(nextFly);
+        ctx.reply(nextFly ? "Fly mode: ON" : "Fly mode: OFF");
+    }
+}
+
+public class TerminalOverlay implements Node {
+    public static int32 MAX_MESSAGES = 80;
+    public static int32 MAX_HISTORY = 32;
+    public static int32 MAX_INPUT_LEN = 256;
+    public static float64 MESSAGE_VISIBLE_SECONDS = 8.0;
+
+    private bool open;
+    private bool skipOpenChar;
+    private string inputText;
+    private List<TerminalLine> messages;
+    private List<string> history;
+    private int32 historyIndex;
+    private CommandApp cli;
+    private float64 cursorTimer;
+
+    public TerminalOverlay() {
+        this.open = false;
+        this.skipOpenChar = false;
+        this.inputText = "";
+        this.messages = new List<TerminalLine>();
+        this.history = new List<string>();
+        this.historyIndex = 0;
+        this.cursorTimer = 0.0;
+        this.cli = TerminalOverlay::buildCommandApp();
+    }
+
+    public static CommandApp buildCommandApp() {
+        CommandApp app = new CommandApp("solixcube")
+            .about("SolixCube in-game command terminal")
+            .version("0.1.0")
+            .prefix("/");
+
+        Command anchorCmd = new Command("anchor")
+            .about("Manage server chunk anchors")
+            .add_alias("anc")
+            .require_subcommand(true)
+            .subcommand(
+                new Command("create")
+                    .about("Create a chunk anchor")
+                    .add_alias("add")
+                    .arg(Arg::float_arg("x").required(true).help("World X"))
+                    .arg(Arg::float_arg("y").required(true).help("World Y"))
+                    .arg(Arg::float_arg("z").required(true).help("World Z"))
+                    .arg(Arg::float_arg("radius").default_value("64").range_float(16.0, 1024.0).help("Radius (16..1024)"))
+                    .on_execute(TerminalDispatchBridge::handleAnchorCreate)
+            )
+            .subcommand(
+                new Command("remove")
+                    .about("Remove a chunk anchor by ID")
+                    .add_alias("rm")
+                    .arg(Arg::long_arg("id").required(true).help("Anchor ID"))
+                    .on_execute(TerminalDispatchBridge::handleAnchorRemove)
+            )
+            .subcommand(
+                new Command("move")
+                    .about("Move an existing anchor")
+                    .add_alias("pos")
+                    .arg(Arg::long_arg("id").required(true).help("Anchor ID"))
+                    .arg(Arg::float_arg("x").required(true).help("World X"))
+                    .arg(Arg::float_arg("y").required(true).help("World Y"))
+                    .arg(Arg::float_arg("z").required(true).help("World Z"))
+                    .on_execute(TerminalDispatchBridge::handleAnchorMove)
+            )
+            .subcommand(
+                new Command("radius")
+                    .about("Resize an existing anchor")
+                    .add_alias("rad")
+                    .arg(Arg::long_arg("id").required(true).help("Anchor ID"))
+                    .arg(Arg::float_arg("radius").required(true).range_float(16.0, 1024.0).help("Radius (16..1024)"))
+                    .on_execute(TerminalDispatchBridge::handleAnchorRadius)
+            )
+            .subcommand(
+                new Command("list")
+                    .about("List active server anchors")
+                    .add_alias("ls")
+                    .on_execute(TerminalDispatchBridge::handleAnchorList)
+            );
+        app.register(anchorCmd);
+
+        app.register(
+            new Command("spawn")
+                .about("Set server spawn position")
+                .add_alias("setspawn")
+                .arg(Arg::float_arg("x").required(true).help("Spawn X"))
+                .arg(Arg::float_arg("y").required(true).help("Spawn Y"))
+                .arg(Arg::float_arg("z").required(true).help("Spawn Z"))
+                .on_execute(TerminalDispatchBridge::handleSetSpawn)
+        );
+
+        app.register(
+            new Command("tp")
+                .about("Teleport a player")
+                .add_alias("teleport")
+                .arg(Arg::float_arg("x").required(true).help("Target X"))
+                .arg(Arg::float_arg("y").required(true).help("Target Y"))
+                .arg(Arg::float_arg("z").required(true).help("Target Z"))
+                .arg(Arg::long_arg("target").short_name('t').flag_only().default_value("0").help("Player entity UUID (0 = self)"))
+                .arg(Arg::float_arg("yaw").flag_only().help("Optional yaw (radians)"))
+                .arg(Arg::float_arg("pitch").flag_only().help("Optional pitch (radians)"))
+                .on_execute(TerminalDispatchBridge::handleTeleport)
+        );
+
+        app.register(
+            new Command("view")
+                .about("Set your view/interest radius")
+                .add_alias("viewradius")
+                .arg(Arg::float_arg("radius").required(true).range_float(16.0, 1024.0).help("Radius (16..1024)"))
+                .on_execute(TerminalDispatchBridge::handleSetViewRadius)
+        );
+
+        app.register(
+            new Command("info")
+                .about("Show server status snapshot")
+                .add_alias("status")
+                .on_execute(TerminalDispatchBridge::handleInfo)
+        );
+
+        app.register(
+            new Command("players")
+                .about("List connected players")
+                .add_alias("list")
+                .on_execute(TerminalDispatchBridge::handlePlayers)
+        );
+
+        app.register(
+            new Command("ping")
+                .about("Send a ping request to the server")
+                .on_execute(TerminalDispatchBridge::handlePing)
+        );
+
+        app.register(
+            new Command("clear")
+                .about("Clear terminal messages")
+                .on_execute(TerminalDispatchBridge::handleClear)
+        );
+
+        app.register(
+            new Command("fly")
+                .about("Toggle or set fly mode")
+                .arg(Arg::string_arg("mode").default_value("toggle").choice("toggle").choice("on").choice("off").help("on, off, or toggle"))
+                .on_execute(TerminalDispatchBridge::handleFly)
+        );
+
+        return app;
+    }
+
+    public bool isOpen() {
+        return this.open;
+    }
+
+    public void openTerminal(string initialText) {
+        this.open = true;
+        this.skipOpenChar = true;
+        this.inputText = (initialText != null) ? initialText : "";
+        this.historyIndex = this.history.size();
+        this.cursorTimer = 0.0;
+    }
+
+    public void closeTerminal() {
+        this.open = false;
+        this.skipOpenChar = false;
+        this.inputText = "";
+    }
+
+    public void clearMessages() {
+        this.messages.clear();
+    }
+
+    public void addMessage(string text, Color color) {
+        if (text == null) {
+            return;
+        }
+        List<string> lines = CliLexer::split_by_char(text, '\n');
+        float64 now = GetTime();
+        int32 idx = 0;
+        while (idx < lines.size()) {
+            string line = lines.get(idx);
+            this.messages.add(new TerminalLine(line, color, now));
+            idx = idx + 1;
+        }
+        while (this.messages.size() > TerminalOverlay::MAX_MESSAGES) {
+            this.messages.remove_at(0);
+        }
+    }
+
+    public void addChat(string senderName, string message) {
+        string prefix = (senderName != null && senderName.length > 0) ? ("<" + senderName + "> ") : "";
+        this.addMessage(prefix + message, Color::RAYWHITE);
+    }
+
+    public void addSystem(string message, bool isError) {
+        this.addMessage(message, isError ? Color::RED : Color::YELLOW);
+    }
+
+    private static string dropLastChar(string text) {
+        if (text == null || text.length <= 1) {
+            return "";
+        }
+        int32 newLen = text.length - 1;
+        char[] buf = new char[newLen];
+        int32 idx = 0;
+        while (idx < newLen) {
+            buf[idx] = text[idx];
+            idx = idx + 1;
+        }
+        return new String(buf).data;
+    }
+
+    private void recordHistory(string prompt) {
+        int32 count = this.history.size();
+        if (count > 0 && this.history.get(count - 1) == prompt) {
+            return;
+        }
+        this.history.add(prompt);
+        while (this.history.size() > TerminalOverlay::MAX_HISTORY) {
+            this.history.remove_at(0);
+        }
+    }
+
+    public void submitPrompt(string rawPrompt, Client client) {
+        this.submitPrompt(rawPrompt, client, null);
+    }
+
+    public void submitPrompt(string rawPrompt, Client client, MyPlayer player) {
+        String trimmedObj = new String((rawPrompt != null) ? rawPrompt : "").trim();
+        if (trimmedObj.length() == 0) {
+            return;
+        }
+        string prompt = trimmedObj.data;
+        this.recordHistory(prompt);
+
+        // Prompt starting with '/' is dispatched through solix_cli; otherwise send as chat message.
+        if (prompt[0] == '/') {
+            TerminalDispatchBridge::activeClient = client;
+            TerminalDispatchBridge::activeTerminal = this;
+            TerminalDispatchBridge::activePlayer = player;
+            CliResult res = this.cli.dispatch(prompt);
+            TerminalDispatchBridge::activeClient = null;
+            TerminalDispatchBridge::activeTerminal = null;
+            TerminalDispatchBridge::activePlayer = null;
+
+            if (res.output.length > 0) {
+                this.addMessage(res.output, res.help_shown ? Color::SKYBLUE : Color::GREEN);
+            }
+            if (!res.ok || res.error.length > 0) {
+                string errText = (res.error.length > 0) ? res.error : "Command failed";
+                this.addSystem(errText, true);
+            }
+            return;
+        }
+
+        if (client == null || !client.isConnected()) {
+            this.addSystem("Not connected to a server", true);
+            return;
+        }
+        int64 reqId = TerminalDispatchBridge::allocReqId();
+        if (!client.send(new ChatMessagePacket(reqId, prompt))) {
+            this.addSystem("Failed to send chat message", true);
+        }
+    }
+
+    public void update(Application app) {
+    }
+
+    public void render(Application app) {
+    }
+
+    public bool updateInput(Client client) {
+        return this.updateInput(client, null);
+    }
+
+    // Returns true if the terminal consumed ESC/input on this frame (so GameState won't open PauseState).
+    public bool updateInput(Client client, MyPlayer player) {
+        this.cursorTimer = this.cursorTimer + (float64)GetFrameTime();
+
+        if (!this.open) {
+            if (IsKeyPressed(KeyboardKey::KEY_T)) {
+                this.openTerminal("");
+                return true;
+            }
+            if (IsKeyPressed(KeyboardKey::KEY_SLASH)) {
+                this.openTerminal("/");
+                return true;
+            }
+            return false;
+        }
+
+        if (IsKeyPressed(KeyboardKey::KEY_ESCAPE)) {
+            this.closeTerminal();
+            return true;
+        }
+
+        if (IsKeyPressed(KeyboardKey::KEY_ENTER) || IsKeyPressed(KeyboardKey::KEY_KP_ENTER)) {
+            string toSubmit = this.inputText;
+            this.closeTerminal();
+            this.submitPrompt(toSubmit, client, player);
+            return true;
+        }
+
+        if (IsKeyPressed(KeyboardKey::KEY_BACKSPACE) || IsKeyPressedRepeat(KeyboardKey::KEY_BACKSPACE)) {
+            this.inputText = TerminalOverlay::dropLastChar(this.inputText);
+        }
+
+        if (IsKeyPressed(KeyboardKey::KEY_UP)) {
+            if (this.history.size() > 0 && this.historyIndex > 0) {
+                this.historyIndex = this.historyIndex - 1;
+                this.inputText = this.history.get(this.historyIndex);
+            }
+        }
+        if (IsKeyPressed(KeyboardKey::KEY_DOWN)) {
+            if (this.historyIndex + 1 < this.history.size()) {
+                this.historyIndex = this.historyIndex + 1;
+                this.inputText = this.history.get(this.historyIndex);
+            } else {
+                this.historyIndex = this.history.size();
+                this.inputText = "";
+            }
+        }
+
+        if (IsKeyPressed(KeyboardKey::KEY_TAB) && this.inputText.length > 0 && this.inputText[0] == '/') {
+            List<string> matches = this.cli.complete(this.inputText);
+            if (matches.size() == 1) {
+                string suggestion = matches.get(0);
+                // Replace the last token stem after whitespace or '/'.
+                int32 cut = this.inputText.length;
+                while (cut > 0 && this.inputText[cut - 1] != ' ' && this.inputText[cut - 1] != '/') {
+                    cut = cut - 1;
+                }
+                string prefix = CliLexer::substring(this.inputText, 0, cut);
+                this.inputText = prefix + suggestion;
+            } else if (matches.size() > 1) {
+                string joined = "Matches: ";
+                int32 mi = 0;
+                while (mi < matches.size()) {
+                    if (mi > 0) {
+                        joined = joined + ", ";
+                    }
+                    joined = joined + matches.get(mi);
+                    mi = mi + 1;
+                }
+                this.addMessage(joined, Color::SKYBLUE);
+            }
+        }
+
+        // Drain typed printable ASCII characters from raylib's input queue.
+        int32 ch = GetCharPressed();
+        while (ch > 0) {
+            if (this.skipOpenChar) {
+                this.skipOpenChar = false;
+            } else if (ch >= 32 && ch <= 126 && this.inputText.length < TerminalOverlay::MAX_INPUT_LEN) {
+                this.inputText = this.inputText + CliLexer::char_to_str((char)ch);
+            }
+            ch = GetCharPressed();
+        }
+        this.skipOpenChar = false;
+
+        return true;
+    }
+
+    public void renderTerminal() {
+        int32 screenW = GetScreenWidth();
+        int32 screenH = GetScreenHeight();
+        int32 fontSize = 16;
+        int32 lineStep = 20;
+        int32 margin = 12;
+        int32 panelW = screenW - (margin * 2);
+        if (panelW > 760) {
+            panelW = 760;
+        }
+        if (panelW < 260) {
+            panelW = 260;
+        }
+
+        int32 inputH = 30;
+        int32 inputY = screenH - inputH - margin;
+        int32 maxVisible = this.open ? 14 : 6;
+        int32 msgCount = this.messages.size();
+        int32 startIdx = msgCount - maxVisible;
+        if (startIdx < 0) {
+            startIdx = 0;
+        }
+
+        float64 now = GetTime();
+        int32 drawn = 0;
+        int32 idx = msgCount - 1;
+        while (idx >= startIdx) {
+            TerminalLine line = this.messages.get(idx);
+            float64 age = now - line.timestamp;
+            if (!this.open && age > TerminalOverlay::MESSAGE_VISIBLE_SECONDS) {
+                idx = idx - 1;
+                continue;
+            }
+            float32 alphaScale = 1.0f;
+            if (!this.open && age > (TerminalOverlay::MESSAGE_VISIBLE_SECONDS - 2.0)) {
+                alphaScale = (float32)((TerminalOverlay::MESSAGE_VISIBLE_SECONDS - age) / 2.0);
+                if (alphaScale < 0.0f) { alphaScale = 0.0f; }
+                if (alphaScale > 1.0f) { alphaScale = 1.0f; }
+            }
+            uint8 bgA = (uint8)((float32)(this.open ? 170 : 120) * alphaScale);
+            uint8 fgA = (uint8)(255.0f * alphaScale);
+            int32 drawY = inputY - 8 - ((drawn + 1) * lineStep);
+            DrawRectangle(margin, drawY - 1, panelW, lineStep, new Color((uint8)0, (uint8)0, (uint8)0, bgA));
+            Color c = new Color(line.color.r, line.color.g, line.color.b, fgA);
+            DrawText(line.text, margin + 8, drawY + 2, fontSize, c);
+            drawn = drawn + 1;
+            idx = idx - 1;
+        }
+
+        if (this.open) {
+            DrawRectangle(margin, inputY, panelW, inputH, new Color((uint8)12, (uint8)12, (uint8)18, (uint8)220));
+            DrawRectangleLines(margin, inputY, panelW, inputH, new Color((uint8)160, (uint8)190, (uint8)255, (uint8)220));
+            bool showCursor = (((int32)(this.cursorTimer * 2.0)) % 2) == 0;
+            string cursor = showCursor ? "_" : "";
+            string display = "> " + this.inputText + cursor;
+            DrawText(display, margin + 8, inputY + 7, fontSize, Color::RAYWHITE);
+
+            string hint = (this.inputText.length > 0 && this.inputText[0] == '/')
+                ? "CMD | TAB complete | ESC close"
+                : "CHAT | / for cmd | ESC close";
+            int32 hintW = MeasureText(hint, 12);
+            if (MeasureText(display, fontSize) + hintW + 24 < panelW) {
+                DrawText(hint, margin + panelW - hintW - 8, inputY + 9, 12, Color::GRAY);
+            }
+        }
+    }
+}

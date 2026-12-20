@@ -1,0 +1,108 @@
+package solixcube;
+
+import raylib.*;
+import solix.io.Path;
+
+public class World implements Node {
+    public static float32 SPAWN_ANCHOR_RADIUS = 128.0f;
+
+    private int64 seed;
+    private Path saveFilePath;
+    private bool headless;
+    private ChunkGenerator generator;
+    private ChunkManagement chunkManager;
+    private Vector3 spawnPosition;
+    private int64 spawnAnchorId;
+    private bool shutDown;
+
+    public World(int64 seed, Path saveFilePath, bool headless) {
+        this.seed = seed;
+        this.saveFilePath = saveFilePath;
+        this.headless = headless;
+        this.shutDown = false;
+
+        // Register all shared BlockModel definitions (GPU atlas skipped in headless mode).
+        BlockModelRegistry::init(headless);
+
+        this.generator = new ChunkGenerator(seed);
+        this.chunkManager = new ChunkManagement(this.generator, saveFilePath, headless);
+
+        int32 spawnSurface = this.generator.surfaceHeightAt(0, 0);
+        float32 spawnY = (float32)(spawnSurface - (CHUNK_HEIGHT / 2)) + 2.0f;
+        this.spawnPosition = new Vector3(0.0f, spawnY, 0.0f);
+
+        // Spawn anchor is created inside ChunkManagement only when headless=true (server side).
+        this.spawnAnchorId = this.chunkManager.getSpawnAnchorId();
+        Logger::info(
+            "World",
+            "Created (seed=" + seed + ", headless=" + headless + ", spawnAnchorId=" + this.spawnAnchorId + ", radius=" + World::SPAWN_ANCHOR_RADIUS + ", loadedChunks=" + this.chunkManager.loadedChunkCount() + ")"
+        );
+    }
+
+    public bool isHeadless() {
+        return this.headless;
+    }
+
+    public int64 getSeed() {
+        return this.seed;
+    }
+
+    public Vector3 getSpawnPosition() {
+        return this.spawnPosition;
+    }
+
+    public void setSpawnPosition(Vector3 position) {
+        if (position == null) {
+            return;
+        }
+        this.spawnPosition = new Vector3(position.x, position.y, position.z);
+        if (this.spawnAnchorId > 0L && this.chunkManager != null) {
+            this.chunkManager.setAnchorPosition(this.spawnAnchorId, this.spawnPosition);
+        }
+        Logger::info(
+            "World",
+            "Updated spawn position to (" + position.x + ", " + position.y + ", " + position.z + ")"
+        );
+    }
+
+    public int64 getSpawnAnchorId() {
+        return this.spawnAnchorId;
+    }
+
+    public ChunkGenerator getGenerator() {
+        return this.generator;
+    }
+
+    public ChunkManagement getChunkManager() {
+        return this.chunkManager;
+    }
+
+    public void updateHeadless() {
+        this.chunkManager.updateHeadless();
+    }
+
+    public void update(Application app) {
+        this.chunkManager.update(app);
+    }
+
+    public void render(Application app) {
+        if (!this.headless) {
+            this.chunkManager.render(app);
+        }
+    }
+
+    public void renderWithCamera(Application app, Vector3 camPos, Vector3 camLook) {
+        if (!this.headless) {
+            this.chunkManager.renderWithCamera(app, camPos, camLook);
+        }
+    }
+
+    public void shutdown() {
+        if (this.shutDown) {
+            return;
+        }
+        this.shutDown = true;
+        Logger::info("World", "Shutting down (headless=" + this.headless + ")");
+        this.chunkManager.shutdown();
+    }
+}

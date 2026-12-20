@@ -1,0 +1,635 @@
+package solixcube;
+
+import raylib.*;
+import solix.collections.List;
+import solix.io.Console;
+import solix.io.Path;
+
+public class TestRunner {
+    private static bool approxEq(float32 a, float32 b, float32 eps) {
+        float32 diff = a - b;
+        if (diff < 0.0f) {
+            diff = -diff;
+        }
+        return diff <= eps;
+    }
+
+    private static CommandResponsePacket waitForCommandResponse(Client client, int64 expectedReqId) {
+        int32 waits = 0;
+        while (waits < 1200) {
+            List<Packet> incoming = client.drainInbound();
+            if (incoming != null) {
+                int32 idx = 0;
+                while (idx < incoming.size()) {
+                    Packet pkt = incoming.get(idx);
+                    if (pkt.packetType() == PacketType::COMMAND_RESPONSE) {
+                        CommandResponsePacket resp = (CommandResponsePacket)pkt;
+                        if (resp != null && resp.requestId == expectedReqId) {
+                            return resp;
+                        }
+                    }
+                    idx = idx + 1;
+                }
+            }
+            Thread::sleep(20L);
+            waits = waits + 1;
+        }
+        return null;
+    }
+
+    private static AnchorListResponsePacket waitForAnchorList(Client client, int64 expectedReqId) {
+        int32 waits = 0;
+        while (waits < 1200) {
+            List<Packet> incoming = client.drainInbound();
+            if (incoming != null) {
+                int32 idx = 0;
+                while (idx < incoming.size()) {
+                    Packet pkt = incoming.get(idx);
+                    if (pkt.packetType() == PacketType::ANCHOR_LIST_RESPONSE) {
+                        AnchorListResponsePacket resp = (AnchorListResponsePacket)pkt;
+                        if (resp != null && resp.requestId == expectedReqId) {
+                            return resp;
+                        }
+                    }
+                    idx = idx + 1;
+                }
+            }
+            Thread::sleep(20L);
+            waits = waits + 1;
+        }
+        return null;
+    }
+
+    private static ServerInfoResponsePacket waitForServerInfo(Client client, int64 expectedReqId) {
+        int32 waits = 0;
+        while (waits < 1200) {
+            List<Packet> incoming = client.drainInbound();
+            if (incoming != null) {
+                int32 idx = 0;
+                while (idx < incoming.size()) {
+                    Packet pkt = incoming.get(idx);
+                    if (pkt.packetType() == PacketType::SERVER_INFO_RESPONSE) {
+                        ServerInfoResponsePacket resp = (ServerInfoResponsePacket)pkt;
+                        if (resp != null && resp.requestId == expectedReqId) {
+                            return resp;
+                        }
+                    }
+                    idx = idx + 1;
+                }
+            }
+            Thread::sleep(20L);
+            waits = waits + 1;
+        }
+        return null;
+    }
+
+    private static ListPlayersResponsePacket waitForListPlayers(Client client, int64 expectedReqId) {
+        int32 waits = 0;
+        while (waits < 1200) {
+            List<Packet> incoming = client.drainInbound();
+            if (incoming != null) {
+                int32 idx = 0;
+                while (idx < incoming.size()) {
+                    Packet pkt = incoming.get(idx);
+                    if (pkt.packetType() == PacketType::LIST_PLAYERS_RESPONSE) {
+                        ListPlayersResponsePacket resp = (ListPlayersResponsePacket)pkt;
+                        if (resp != null && resp.requestId == expectedReqId) {
+                            return resp;
+                        }
+                    }
+                    idx = idx + 1;
+                }
+            }
+            Thread::sleep(20L);
+            waits = waits + 1;
+        }
+        return null;
+    }
+
+    private static PlayerTeleportPacket waitForTeleport(Client client, int64 expectedUuid) {
+        int32 waits = 0;
+        while (waits < 1200) {
+            List<Packet> incoming = client.drainInbound();
+            if (incoming != null) {
+                int32 idx = 0;
+                while (idx < incoming.size()) {
+                    Packet pkt = incoming.get(idx);
+                    if (pkt.packetType() == PacketType::PLAYER_TELEPORT) {
+                        PlayerTeleportPacket tp = (PlayerTeleportPacket)pkt;
+                        if (tp != null && tp.entityUuid == expectedUuid) {
+                            return tp;
+                        }
+                    }
+                    idx = idx + 1;
+                }
+            }
+            Thread::sleep(20L);
+            waits = waits + 1;
+        }
+        return null;
+    }
+
+    private static ChatBroadcastPacket waitForChatBroadcast(Client client, string expectedMsg) {
+        int32 waits = 0;
+        while (waits < 1200) {
+            List<Packet> incoming = client.drainInbound();
+            if (incoming != null) {
+                int32 idx = 0;
+                while (idx < incoming.size()) {
+                    Packet pkt = incoming.get(idx);
+                    if (pkt.packetType() == PacketType::CHAT_BROADCAST) {
+                        ChatBroadcastPacket chat = (ChatBroadcastPacket)pkt;
+                        if (chat != null && chat.message == expectedMsg) {
+                            return chat;
+                        }
+                    }
+                    idx = idx + 1;
+                }
+            }
+            Thread::sleep(20L);
+            waits = waits + 1;
+        }
+        return null;
+    }
+
+    private static BlockUpdatePacket waitForBlockUpdate(Client client, int32 bx, int32 by, int32 bz, int32 maxWaits) {
+        int32 waits = 0;
+        while (waits < maxWaits) {
+            List<Packet> incoming = client.drainInbound();
+            if (incoming != null) {
+                int32 idx = 0;
+                while (idx < incoming.size()) {
+                    Packet pkt = incoming.get(idx);
+                    if (pkt.packetType() == PacketType::BLOCK_UPDATE) {
+                        BlockUpdatePacket upd = (BlockUpdatePacket)pkt;
+                        if (upd != null && upd.bx == bx && upd.by == by && upd.bz == bz) {
+                            return upd;
+                        }
+                    }
+                    idx = idx + 1;
+                }
+            }
+            Thread::sleep(20L);
+            waits = waits + 1;
+        }
+        return null;
+    }
+
+    private static int32 cleanupFail(Client c1, Client c2, Server server, Thread serverThread, int32 code, string msg) {
+        Console::println("FAIL: " + msg);
+        if (c1 != null) { c1.disconnect(); }
+        if (c2 != null) { c2.disconnect(); }
+        if (server != null) { server.stop(); }
+        if (serverThread != null) { serverThread.join(); }
+        return code;
+    }
+
+    public static int32 test() {
+        Console::println("=== [Test] Headless Server (20 TPS) + 2-Client Entity Sync + World Test ===");
+
+        // 1. Verify Entity fixed-point serialization round-trip and chunk migration.
+        World headlessWorld = new World(1337L, new Path("./worlds/test_world"), true);
+        Player localTest = new Player(42L, 1L, new Vector3(0.0f, 12.5f, 0.0f), true);
+        localTest.yaw = 1.25f;
+        localTest.pitch = -0.4f;
+        headlessWorld.getChunkManager().registerEntity(localTest);
+
+        if (headlessWorld.getChunkManager().getEntityByUuid(42L) != localTest) {
+            Console::println("FAIL: entitiesByUuid lookup failed");
+            headlessWorld.shutdown();
+            return 1;
+        }
+        Chunk c00 = headlessWorld.getChunkManager().getChunk(0, 0);
+        if (c00 == null || !c00.hasEntity(42L)) {
+            Console::println("FAIL: entity not registered in chunk (0, 0)");
+            headlessWorld.shutdown();
+            return 2;
+        }
+
+        int8[] savedBytes = localTest.serialize();
+        Player restored = new Player(42L, 1L, new Vector3(0.0f, 0.0f, 0.0f), true);
+        restored.deserialize(savedBytes);
+        if (restored.position.y < 12.4f || restored.position.y > 12.6f) {
+            Console::println("FAIL: fixed-point y round-trip mismatch");
+            headlessWorld.shutdown();
+            return 3;
+        }
+
+        // Cross into chunk (2, 0) and confirm spatial migration.
+        localTest.position = new Vector3(32.0f, 12.5f, 0.0f);
+        localTest.updateServer(headlessWorld);
+        if (c00.hasEntity(42L)) {
+            Console::println("FAIL: entity remained in old chunk (0, 0)");
+            headlessWorld.shutdown();
+            return 4;
+        }
+        Chunk c20 = headlessWorld.getChunkManager().getChunk(2, 0);
+        if (c20 == null || !c20.hasEntity(42L)) {
+            Console::println("FAIL: entity missing from new chunk (2, 0)");
+            headlessWorld.shutdown();
+            return 5;
+        }
+        headlessWorld.getChunkManager().unregisterEntity(42L);
+        headlessWorld.shutdown();
+
+        // 2. Verify two clients connected to one headless server exchange PLAYER_SYNC_PUSH -> ENTITY_SYNC_BATCH -> ENTITY_DESPAWN.
+        int32 port = 25992;
+        Server server = new Server("127.0.0.1", port, new Path("./worlds/test_world"));
+        Thread serverThread = new Thread("solixcube-test-server", () => {
+            server.start();
+        });
+        serverThread.start();
+        int32 startWaits = 0;
+        while (!server.isRunning() && startWaits < 2400) {
+            Thread::sleep(50L);
+            startWaits = startWaits + 1;
+        }
+        if (!server.isRunning()) {
+            Console::println("FAIL: server did not start in time");
+            server.stop();
+            serverThread.join();
+            return 6;
+        }
+
+        Client c1 = new Client("127.0.0.1", port);
+        Client c2 = new Client("127.0.0.1", port);
+        if (!c1.connectWithRetry(40, 50L) || !c2.connectWithRetry(40, 50L)) {
+            Console::println("FAIL: clients failed to connect");
+            c1.disconnect();
+            c2.disconnect();
+            server.stop();
+            serverThread.join();
+            return 6;
+        }
+
+        int32 waits = 0;
+        while ((!c1.hasSpawnInfo() || !c2.hasSpawnInfo()) && waits < 240) {
+            Thread::sleep(25L);
+            waits = waits + 1;
+        }
+        if (!c1.hasSpawnInfo() || !c2.hasSpawnInfo()) {
+            Console::println("FAIL: clients missing spawn info");
+            c1.disconnect();
+            c2.disconnect();
+            server.stop();
+            serverThread.join();
+            return 7;
+        }
+
+        // Verify join broadcasts are delivered to connected clients (c1 and c2 each see their own join).
+        ChatBroadcastPacket joinSelf1 = TestRunner::waitForChatBroadcast(c1, "Player #" + c1.getClientId() + " joined the world");
+        ChatBroadcastPacket joinSelf2 = TestRunner::waitForChatBroadcast(c2, "Player #" + c2.getClientId() + " joined the world");
+        if (joinSelf1 == null || joinSelf1.senderClientId != 0L || joinSelf2 == null || joinSelf2.senderClientId != 0L) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 36, "clients did not receive join broadcast");
+        }
+
+        // Push c1 position and verify c2 receives ENTITY_SYNC_BATCH containing c1's uuid.
+        Player p1 = new Player(c1.getPlayerEntityUuid(), c1.getClientId(), new Vector3(4.0f, 15.0f, -2.0f), true);
+        c1.queuePlayerSync(new PlayerSyncPacket(p1.uuid, p1.serialize()));
+
+        bool sawP1 = false;
+        waits = 0;
+        while (!sawP1 && waits < 40) {
+            List<Packet> incoming = c2.drainInbound();
+            if (incoming != null) {
+                int32 idx = 0;
+                while (idx < incoming.size()) {
+                    Packet pkt = incoming.get(idx);
+                    if (pkt.packetType() == PacketType::ENTITY_SYNC_BATCH) {
+                        EntitySyncBatchPacket batch = (EntitySyncBatchPacket)pkt;
+                        int32 ei = 0;
+                        while (ei < batch.entries.size()) {
+                            if (batch.entries.get(ei).uuid == c1.getPlayerEntityUuid()) {
+                                sawP1 = true;
+                            }
+                            ei = ei + 1;
+                        }
+                    }
+                    idx = idx + 1;
+                }
+            }
+            Thread::sleep(25L);
+            waits = waits + 1;
+        }
+        if (!sawP1) {
+            Console::println("FAIL: client 2 never received client 1 entity sync");
+            c1.disconnect();
+            c2.disconnect();
+            server.stop();
+            serverThread.join();
+            return 8;
+        }
+
+        // 3. Verify admin/world request packets (anchors, spawn, view radius, teleport, server info, players).
+        int64 c1Uuid = c1.getPlayerEntityUuid();
+        int64 c2Uuid = c2.getPlayerEntityUuid();
+
+        // 3a. SERVER_INFO_REQUEST
+        c1.send(new ServerInfoRequestPacket(100L));
+        ServerInfoResponsePacket info1 = TestRunner::waitForServerInfo(c1, 100L);
+        if (info1 == null || info1.clientCount != 2 || info1.tickRateTps != Server::TICK_RATE_TPS || info1.spawnAnchorId <= 0L) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 10, "SERVER_INFO_REQUEST returned unexpected state");
+        }
+        int64 spawnAnchorId = info1.spawnAnchorId;
+
+        // 3b. ANCHOR_CREATE_REQUEST (invalid radius rejected, valid radius accepted)
+        c1.send(new AnchorCreateRequestPacket(101L, new Vector3(10.0f, 5.0f, 20.0f), 4.0f));
+        CommandResponsePacket badCreate = TestRunner::waitForCommandResponse(c1, 101L);
+        if (badCreate == null || badCreate.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 11, "invalid anchor radius should have been rejected");
+        }
+
+        c1.send(new AnchorCreateRequestPacket(102L, new Vector3(64.0f, 12.0f, -48.0f), 48.0f));
+        CommandResponsePacket goodCreate = TestRunner::waitForCommandResponse(c1, 102L);
+        if (goodCreate == null || !goodCreate.ok || goodCreate.resultId <= 0L) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 12, "ANCHOR_CREATE_REQUEST failed");
+        }
+        int64 newAnchorId = goodCreate.resultId;
+
+        // 3c. ANCHOR_LIST_REQUEST confirms created anchor
+        c1.send(new AnchorListRequestPacket(103L));
+        AnchorListResponsePacket list1 = TestRunner::waitForAnchorList(c1, 103L);
+        if (list1 == null) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 13, "ANCHOR_LIST_REQUEST timed out");
+        }
+        bool foundCreated = false;
+        int32 ai = 0;
+        while (ai < list1.anchors.size()) {
+            AnchorInfoEntry entry = list1.anchors.get(ai);
+            if (entry.id == newAnchorId
+                && TestRunner::approxEq(entry.position.x, 64.0f, 0.05f)
+                && TestRunner::approxEq(entry.position.z, -48.0f, 0.05f)
+                && TestRunner::approxEq(entry.radius, 48.0f, 0.05f)) {
+                foundCreated = true;
+            }
+            ai = ai + 1;
+        }
+        if (!foundCreated) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 14, "created anchor missing or wrong in ANCHOR_LIST_RESPONSE");
+        }
+
+        // 3d. ANCHOR_SET_POSITION_REQUEST & ANCHOR_SET_RADIUS_REQUEST
+        c1.send(new AnchorSetPositionRequestPacket(104L, 999999L, new Vector3(0.0f, 0.0f, 0.0f)));
+        CommandResponsePacket badMove = TestRunner::waitForCommandResponse(c1, 104L);
+        if (badMove == null || badMove.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 15, "moving missing anchor should have failed");
+        }
+
+        c1.send(new AnchorSetPositionRequestPacket(105L, newAnchorId, new Vector3(128.0f, 20.0f, 96.0f)));
+        CommandResponsePacket goodMove = TestRunner::waitForCommandResponse(c1, 105L);
+        if (goodMove == null || !goodMove.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 16, "ANCHOR_SET_POSITION_REQUEST failed");
+        }
+
+        c1.send(new AnchorSetRadiusRequestPacket(106L, newAnchorId, 9999.0f));
+        CommandResponsePacket badRad = TestRunner::waitForCommandResponse(c1, 106L);
+        if (badRad == null || badRad.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 17, "oversized anchor radius should have failed");
+        }
+
+        c1.send(new AnchorSetRadiusRequestPacket(107L, newAnchorId, 96.0f));
+        CommandResponsePacket goodRad = TestRunner::waitForCommandResponse(c1, 107L);
+        if (goodRad == null || !goodRad.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 18, "ANCHOR_SET_RADIUS_REQUEST failed");
+        }
+
+        c1.send(new AnchorListRequestPacket(108L));
+        AnchorListResponsePacket list2 = TestRunner::waitForAnchorList(c1, 108L);
+        if (list2 == null) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 19, "ANCHOR_LIST_REQUEST after update timed out");
+        }
+        bool foundUpdated = false;
+        ai = 0;
+        while (ai < list2.anchors.size()) {
+            AnchorInfoEntry entry = list2.anchors.get(ai);
+            if (entry.id == newAnchorId
+                && TestRunner::approxEq(entry.position.x, 128.0f, 0.05f)
+                && TestRunner::approxEq(entry.position.y, 20.0f, 0.05f)
+                && TestRunner::approxEq(entry.position.z, 96.0f, 0.05f)
+                && TestRunner::approxEq(entry.radius, 96.0f, 0.05f)) {
+                foundUpdated = true;
+            }
+            ai = ai + 1;
+        }
+        if (!foundUpdated) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 19, "anchor position/radius update not reflected in list (count=" + list2.anchors.size() + ")");
+        }
+
+        // 3e. ANCHOR_REMOVE_REQUEST (protects spawn anchor, removes custom anchor)
+        c1.send(new AnchorRemoveRequestPacket(109L, spawnAnchorId));
+        CommandResponsePacket removeSpawn = TestRunner::waitForCommandResponse(c1, 109L);
+        if (removeSpawn == null || removeSpawn.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 20, "removing spawn anchor should have been rejected");
+        }
+
+        c1.send(new AnchorRemoveRequestPacket(110L, newAnchorId));
+        CommandResponsePacket removeCustom = TestRunner::waitForCommandResponse(c1, 110L);
+        if (removeCustom == null || !removeCustom.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 21, "ANCHOR_REMOVE_REQUEST failed for custom anchor");
+        }
+
+        c1.send(new AnchorListRequestPacket(111L));
+        AnchorListResponsePacket list3 = TestRunner::waitForAnchorList(c1, 111L);
+        if (list3 == null) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 22, "ANCHOR_LIST_REQUEST after remove timed out");
+        }
+        ai = 0;
+        while (ai < list3.anchors.size()) {
+            if (list3.anchors.get(ai).id == newAnchorId) {
+                return TestRunner::cleanupFail(c1, c2, server, serverThread, 23, "removed anchor still present in ANCHOR_LIST_RESPONSE");
+            }
+            ai = ai + 1;
+        }
+
+        // 3f. SET_SPAWN_REQUEST
+        c1.send(new SetSpawnRequestPacket(112L, new Vector3(42.5f, 30.0f, -15.25f)));
+        CommandResponsePacket setSpawnResp = TestRunner::waitForCommandResponse(c1, 112L);
+        if (setSpawnResp == null || !setSpawnResp.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 24, "SET_SPAWN_REQUEST failed");
+        }
+        c1.send(new ServerInfoRequestPacket(113L));
+        ServerInfoResponsePacket info2 = TestRunner::waitForServerInfo(c1, 113L);
+        if (info2 == null
+            || !TestRunner::approxEq(info2.spawnPosition.x, 42.5f, 0.05f)
+            || !TestRunner::approxEq(info2.spawnPosition.y, 30.0f, 0.05f)
+            || !TestRunner::approxEq(info2.spawnPosition.z, -15.25f, 0.05f)) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 25, "SET_SPAWN_REQUEST did not update server spawn");
+        }
+
+        // 3g. SET_VIEW_RADIUS_REQUEST & LIST_PLAYERS_REQUEST
+        c1.send(new SetViewRadiusRequestPacket(114L, 112.0f));
+        CommandResponsePacket viewResp = TestRunner::waitForCommandResponse(c1, 114L);
+        if (viewResp == null || !viewResp.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 26, "SET_VIEW_RADIUS_REQUEST failed");
+        }
+
+        // 3h. TELEPORT_PLAYER_REQUEST (invalid target rejected, c1 teleports c2 with orientation)
+        c1.send(new TeleportPlayerRequestPacket(115L, 999999L, new Vector3(0.0f, 0.0f, 0.0f)));
+        CommandResponsePacket badTp = TestRunner::waitForCommandResponse(c1, 115L);
+        if (badTp == null || badTp.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 27, "teleporting missing player should have failed");
+        }
+
+        c1.send(new TeleportPlayerRequestPacket(116L, c2Uuid, new Vector3(80.0f, 25.0f, -64.0f), 1.5f, -0.25f));
+        CommandResponsePacket goodTp = TestRunner::waitForCommandResponse(c1, 116L);
+        if (goodTp == null || !goodTp.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 28, "TELEPORT_PLAYER_REQUEST failed");
+        }
+        PlayerTeleportPacket tpEvent = TestRunner::waitForTeleport(c2, c2Uuid);
+        if (tpEvent == null
+            || !tpEvent.hasOrientation
+            || !TestRunner::approxEq(tpEvent.position.x, 80.0f, 0.05f)
+            || !TestRunner::approxEq(tpEvent.position.y, 25.0f, 0.05f)
+            || !TestRunner::approxEq(tpEvent.position.z, -64.0f, 0.05f)
+            || !TestRunner::approxEq(tpEvent.yaw, 1.5f, 0.01f)
+            || !TestRunner::approxEq(tpEvent.pitch, -0.25f, 0.01f)) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 29, "client 2 did not receive expected PLAYER_TELEPORT");
+        }
+
+        // Verify LIST_PLAYERS_REQUEST reflects c1 viewRadius and c2 teleported position
+        c1.send(new ListPlayersRequestPacket(117L));
+        ListPlayersResponsePacket playersResp = TestRunner::waitForListPlayers(c1, 117L);
+        if (playersResp == null) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 30, "LIST_PLAYERS_REQUEST timed out");
+        }
+        if (playersResp.players.size() != 2) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 30, "LIST_PLAYERS_REQUEST returned wrong player count: " + playersResp.players.size());
+        }
+        bool verifiedC1 = false;
+        bool verifiedC2 = false;
+        int32 pi = 0;
+        while (pi < playersResp.players.size()) {
+            PlayerInfoEntry pInfo = playersResp.players.get(pi);
+            if (pInfo.entityUuid == c1Uuid && TestRunner::approxEq(pInfo.viewRadius, 112.0f, 0.05f)) {
+                verifiedC1 = true;
+            }
+            if (pInfo.entityUuid == c2Uuid
+                && TestRunner::approxEq(pInfo.position.x, 80.0f, 0.05f)
+                && TestRunner::approxEq(pInfo.position.z, -64.0f, 0.05f)) {
+                verifiedC2 = true;
+            }
+            pi = pi + 1;
+        }
+        if (!verifiedC1 || !verifiedC2) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 31, "LIST_PLAYERS_RESPONSE did not reflect updated viewRadius/position");
+        }
+
+        // 3i. CHAT_SEND_REQUEST -> CHAT_BROADCAST
+        c1.send(new ChatMessagePacket(118L, "   "));
+        CommandResponsePacket emptyChatResp = TestRunner::waitForCommandResponse(c1, 118L);
+        if (emptyChatResp == null || emptyChatResp.ok) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 32, "empty chat message should have been rejected");
+        }
+
+        c1.send(new ChatMessagePacket(119L, "hello everyone"));
+        ChatBroadcastPacket chatC1 = TestRunner::waitForChatBroadcast(c1, "hello everyone");
+        ChatBroadcastPacket chatC2 = TestRunner::waitForChatBroadcast(c2, "hello everyone");
+        if (chatC1 == null || chatC2 == null || chatC2.senderClientId != c1.getClientId()) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 33, "CHAT_BROADCAST missing on client 1 or client 2");
+        }
+
+        // 3j. TerminalOverlay routing (no '/' -> chat broadcast, '/' -> solix_cli command packet)
+        TerminalOverlay term = new TerminalOverlay();
+        term.submitPrompt("via terminal", c1);
+        ChatBroadcastPacket termChat = TestRunner::waitForChatBroadcast(c2, "via terminal");
+        if (termChat == null) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 34, "terminal plain prompt did not broadcast chat");
+        }
+
+        term.submitPrompt("/anchor create 32 10 32 64", c1);
+        CommandResponsePacket termCmdResp = TestRunner::waitForCommandResponse(c1, 2L);
+        if (termCmdResp == null || !termCmdResp.ok || termCmdResp.resultId <= 0L) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 35, "terminal /anchor create command failed");
+        }
+
+        // Invalid command should be handled locally by solix_cli without throwing.
+        term.submitPrompt("/unknowncmd", c1);
+
+        // Verify /fly command toggles/sets fly mode via solix_cli.
+        MyPlayer flyTestPlayer = new MyPlayer(9999L, 1L, new Vector3(0.0f, 10.0f, 0.0f), null, c1);
+        term.submitPrompt("/fly on", c1, flyTestPlayer);
+        if (!flyTestPlayer.flyMode) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 41, "/fly on did not enable flyMode");
+        }
+        term.submitPrompt("/fly off", c1, flyTestPlayer);
+        if (flyTestPlayer.flyMode) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 42, "/fly off did not disable flyMode");
+        }
+        term.submitPrompt("/fly", c1, flyTestPlayer);
+        if (!flyTestPlayer.flyMode) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 43, "/fly toggle did not enable flyMode");
+        }
+
+        // 3k. BLOCK_SET_REQUEST -> BLOCK_UPDATE scoped strictly to chunk subscribers.
+        // c2 is at (80, 25, -64) with radius 128, so (82, 20, -60) is subscribed by c2.
+        c1.send(new BlockSetRequestPacket(120L, 82, 20, -60, (uint8)BLOCK_TYPE::BRICK));
+        BlockUpdatePacket nearPlace = TestRunner::waitForBlockUpdate(c2, 82, 20, -60, 200);
+        if (nearPlace == null || nearPlace.blockId != (uint8)BLOCK_TYPE::BRICK || nearPlace.sourceClientId != c1.getClientId()) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 38, "subscribed client 2 did not receive BLOCK_UPDATE place");
+        }
+
+        // Remove the same block and confirm removal propagates.
+        c1.send(new BlockSetRequestPacket(121L, 82, 20, -60, (uint8)0));
+        BlockUpdatePacket nearBreak = TestRunner::waitForBlockUpdate(c2, 82, 20, -60, 200);
+        if (nearBreak == null || nearBreak.blockId != (uint8)0) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 39, "subscribed client 2 did not receive BLOCK_UPDATE remove");
+        }
+
+        // Block far outside c2's anchor radius must NOT be broadcast to c2.
+        c1.send(new BlockSetRequestPacket(122L, 900, 20, 900, (uint8)BLOCK_TYPE::STONE));
+        BlockUpdatePacket farUpdate = TestRunner::waitForBlockUpdate(c2, 900, 20, 900, 20);
+        if (farUpdate != null) {
+            return TestRunner::cleanupFail(c1, c2, server, serverThread, 40, "unsubscribed client 2 should NOT receive far BLOCK_UPDATE");
+        }
+
+        // 4. Disconnect c1 and verify c2 receives ENTITY_DESPAWN and the leave broadcast.
+        int64 p1Uuid = c1Uuid;
+        c1.disconnect();
+        bool sawDespawn = false;
+        bool sawLeaveMsg = false;
+        waits = 0;
+        while ((!sawDespawn || !sawLeaveMsg) && waits < 80) {
+            List<Packet> incoming = c2.drainInbound();
+            if (incoming != null) {
+                int32 idx = 0;
+                while (idx < incoming.size()) {
+                    Packet pkt = incoming.get(idx);
+                    if (pkt.packetType() == PacketType::ENTITY_DESPAWN) {
+                        EntityDespawnPacket despawn = (EntityDespawnPacket)pkt;
+                        if (despawn.entityUuid == p1Uuid) {
+                            sawDespawn = true;
+                        }
+                    } else if (pkt.packetType() == PacketType::CHAT_BROADCAST) {
+                        ChatBroadcastPacket chat = (ChatBroadcastPacket)pkt;
+                        if (chat != null && chat.senderClientId == 0L && chat.message == "Player #" + c1.getClientId() + " left the world") {
+                            sawLeaveMsg = true;
+                        }
+                    }
+                    idx = idx + 1;
+                }
+            }
+            Thread::sleep(25L);
+            waits = waits + 1;
+        }
+        if (!sawDespawn) {
+            Console::println("FAIL: client 2 never received ENTITY_DESPAWN for client 1");
+            c2.disconnect();
+            server.stop();
+            serverThread.join();
+            return 9;
+        }
+        if (!sawLeaveMsg) {
+            Console::println("FAIL: client 2 never received leave broadcast for client 1");
+            c2.disconnect();
+            server.stop();
+            serverThread.join();
+            return 36;
+        }
+
+        c2.disconnect();
+        server.stop();
+        serverThread.join();
+        Console::println("=== [Test] PASS ===");
+        return 0;
+    }
+}

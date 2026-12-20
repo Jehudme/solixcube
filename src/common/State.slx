@@ -1,0 +1,11 @@
+package solixcube;
+
+public interface State extends Node {
+    string stateName();
+    void onPush(Application app);
+    void onPop(Application app);
+    void onEnter(Application app);
+    void onExit(Application app);
+    bool blocksUpdate();
+    bool isTransparent();
+}

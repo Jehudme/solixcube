@@ -1,0 +1,269 @@
+package solixcube;
+
+import raylib.*;
+import solix.system.Vm;
+import solix.system.VmMetrics;
+
+public class DebugOverlay implements Node {
+    private float32 memRefreshAccum;
+    private float64 vmLiveMb;
+    private float64 vmPeakMb;
+    private int64 vmLiveBytes;
+    private int64 vmLiveBlocks;
+    private int32[] statsBuf;
+
+    public DebugOverlay() {
+        this.memRefreshAccum = 1.0f;
+        this.vmLiveMb = 0.0;
+        this.vmPeakMb = 0.0;
+        this.vmLiveBytes = 0L;
+        this.vmLiveBlocks = 0L;
+        this.statsBuf = new int32[4];
+    }
+
+    public static string fmt2(float64 value) {
+        bool neg = value < 0.0;
+        float64 absVal = neg ? -value : value;
+        int64 scaled = (int64)((absVal * 100.0) + 0.5);
+        int64 whole = scaled / 100L;
+        int64 frac = scaled % 100L;
+        string fracStr = (frac < 10L) ? ("0" + frac) : ("" + frac);
+        return (neg ? "-" : "") + whole + "." + fracStr;
+    }
+
+    private static string cardinalName(Vector3 dir) {
+        float32 ax = absFloat(dir.x);
+        float32 az = absFloat(dir.z);
+        if (ax >= az) {
+            return (dir.x >= 0.0f) ? "east (+X)" : "west (-X)";
+        }
+        return (dir.z >= 0.0f) ? "south (+Z)" : "north (-Z)";
+    }
+
+    private void drawLeftLine(string text, int32 y, int32 fontSize, Color color) {
+        int32 padX = 6;
+        int32 textW = MeasureText(text, fontSize);
+        DrawRectangle(6, y - 1, textW + (padX * 2), fontSize + 3, new Color((uint8)0, (uint8)0, (uint8)0, (uint8)140));
+        DrawText(text, 6 + padX, y, fontSize, color);
+    }
+
+    private void drawRightLine(string text, int32 screenW, int32 y, int32 fontSize, Color color) {
+        int32 padX = 6;
+        int32 textW = MeasureText(text, fontSize);
+        int32 boxX = screenW - textW - (padX * 2) - 6;
+        DrawRectangle(boxX, y - 1, textW + (padX * 2), fontSize + 3, new Color((uint8)0, (uint8)0, (uint8)0, (uint8)140));
+        DrawText(text, boxX + padX, y, fontSize, color);
+    }
+
+    private void refreshMetricsIfNeeded() {
+        this.memRefreshAccum = this.memRefreshAccum + GetFrameTime();
+        if (this.memRefreshAccum >= 0.25f) {
+            this.memRefreshAccum = 0.0f;
+            VmMetrics metrics = Vm::metrics();
+            this.vmLiveBytes = metrics.heap_live_bytes;
+            this.vmLiveMb = (float64)metrics.heap_live_bytes / 1048576.0;
+            this.vmPeakMb = (float64)metrics.heap_peak_bytes / 1048576.0;
+            this.vmLiveBlocks = metrics.heap_live_blocks;
+        }
+    }
+
+    public void update(Application app) {
+    }
+
+    public void render(Application app) {
+    }
+
+    public void renderDebug(
+        MyPlayer player,
+        World world,
+        Client client,
+        Server server,
+        bool isHost,
+        string serverHost,
+        int32 serverPort
+    ) {
+        if (player == null || !player.showDebug) {
+            return;
+        }
+
+        this.refreshMetricsIfNeeded();
+
+        int32 fontSize = 16;
+        int32 lineStep = 19;
+        int32 screenW = GetScreenWidth();
+        int32 screenH = GetScreenHeight();
+
+        Vector3 pos = player.position;
+        Vector3 dir = player.lookDirection();
+        int32 bx = floorToInt(pos.x / BLOCK_DIMENSIONS.x);
+        int32 by = floorToInt(pos.y / BLOCK_DIMENSIONS.y);
+        int32 bz = floorToInt(pos.z / BLOCK_DIMENSIONS.z);
+        int32 cx = player.chunkX;
+        int32 cz = player.chunkZ;
+        int32 lx = bx - ((cx * CHUNK_WIDTH) - (CHUNK_WIDTH / 2));
+        int32 lyLocal = by + (CHUNK_HEIGHT / 2);
+        int32 lz = bz - ((cz * CHUNK_DEPTH) - (CHUNK_DEPTH / 2));
+
+        float64 yawDeg = (float64)player.yaw * 57.295779513;
+        float64 pitchDeg = (float64)player.pitch * 57.295779513;
+
+        int32 fps = GetFPS();
+        float64 frameMs = (float64)GetFrameTime() * 1000.0;
+
+        int32 loadedChunks = 0;
+        int32 dirtyChunks = 0;
+        int32 totalFaces = 0;
+        int32 totalBlocks = 0;
+        int32 anchorCount = 0;
+        int32 entityCount = 0;
+        int64 seed = 0L;
+        BlockHit hit = null;
+
+        if (world != null) {
+            seed = world.getSeed();
+            ChunkManagement cm = world.getChunkManager();
+            cm.populateDebugStats(this.statsBuf);
+            loadedChunks = this.statsBuf[0];
+            dirtyChunks = this.statsBuf[1];
+            totalFaces = this.statsBuf[2];
+            totalBlocks = this.statsBuf[3];
+            anchorCount = cm.anchorCount();
+            entityCount = cm.entityCount();
+            hit = cm.findBlock(pos, dir);
+        }
+
+        // Left side (Minecraft F3 style: engine, position, orientation, chunk, world, target)
+        int32 ly = 8;
+        this.drawLeftLine("SolixCube v2 (" + (isHost ? "HOST" : "CLIENT") + ")", ly, fontSize, Color::YELLOW);
+        ly = ly + lineStep;
+
+        this.drawLeftLine("FPS: " + fps + " (" + DebugOverlay::fmt2(frameMs) + " ms)", ly, fontSize, Color::RAYWHITE);
+        ly = ly + lineStep;
+
+        this.drawLeftLine(
+            "XYZ: " + DebugOverlay::fmt2((float64)pos.x) + " / " + DebugOverlay::fmt2((float64)pos.y) + " / " + DebugOverlay::fmt2((float64)pos.z),
+            ly, fontSize, Color::RAYWHITE
+        );
+        ly = ly + lineStep;
+
+        this.drawLeftLine("Block: " + bx + " " + by + " " + bz, ly, fontSize, Color::RAYWHITE);
+        ly = ly + lineStep;
+
+        this.drawLeftLine(
+            "Chunk: (" + cx + ", " + cz + ")  local: (" + lx + ", " + lyLocal + ", " + lz + ")  anchors=" + anchorCount,
+            ly, fontSize, Color::RAYWHITE
+        );
+        ly = ly + lineStep;
+
+        this.drawLeftLine(
+            "Facing: " + DebugOverlay::cardinalName(dir)
+                + " (" + DebugOverlay::fmt2((float64)dir.x)
+                + ", " + DebugOverlay::fmt2((float64)dir.y)
+                + ", " + DebugOverlay::fmt2((float64)dir.z) + ")"
+                + "  yaw=" + DebugOverlay::fmt2(yawDeg)
+                + " pitch=" + DebugOverlay::fmt2(pitchDeg),
+            ly, fontSize, Color::RAYWHITE
+        );
+        ly = ly + lineStep;
+
+        this.drawLeftLine(
+            "Physics: " + (player.flyMode ? "FLY" : "WALK")
+                + "  onGround=" + player.onGround
+                + "  velY=" + DebugOverlay::fmt2((float64)player.velY),
+            ly, fontSize, player.flyMode ? Color::YELLOW : Color::RAYWHITE
+        );
+        ly = ly + lineStep + 4;
+
+        this.drawLeftLine(
+            "Chunks: loaded=" + loadedChunks + " dirty=" + dirtyChunks + " faces=" + totalFaces + " blocks=" + totalBlocks,
+            ly, fontSize, Color::SKYBLUE
+        );
+        ly = ly + lineStep;
+
+        this.drawLeftLine(
+            "Entities: " + entityCount + "  Seed: " + seed,
+            ly, fontSize, Color::SKYBLUE
+        );
+        ly = ly + lineStep + 4;
+
+        if (hit != null) {
+            this.drawLeftLine(
+                "Targeted Block: " + hit.blockName + " @ (" + hit.bx + ", " + hit.by + ", " + hit.bz + ")",
+                ly, fontSize, Color::GREEN
+            );
+            ly = ly + lineStep;
+            this.drawLeftLine(
+                "Face: " + BlockModelRegistry::faceName(hit.face) + "  dist=" + DebugOverlay::fmt2((float64)hit.distance)
+                    + "  neighbor=(" + hit.neighborBx + ", " + hit.neighborBy + ", " + hit.neighborBz + ")",
+                ly, fontSize, Color::GREEN
+            );
+            ly = ly + lineStep;
+        } else {
+            this.drawLeftLine("Targeted Block: none", ly, fontSize, Color::LIGHTGRAY);
+            ly = ly + lineStep;
+        }
+
+        ly = ly + 4;
+        this.drawLeftLine("WASD Move  Space Jump/Up  Shift Down  Ctrl Sprint  Mouse Look  T Chat  / Cmd  F3 Debug  ESC Pause", ly, fontSize, Color::GRAY);
+
+        // Right side (Minecraft F3 style: display, memory, server, connection, ping)
+        bool connected = (client != null && client.isConnected());
+        int64 clientId = (client != null) ? client.getClientId() : 0L;
+        int64 playerUuid = player.uuid;
+        float64 pingMs = (client != null) ? client.getLastPingMs() : -1.0;
+        string pingStr = (pingMs >= 0.0) ? (DebugOverlay::fmt2(pingMs) + " ms") : "--";
+
+        int32 ry = 8;
+        this.drawRightLine("Display: " + screenW + "x" + screenH, screenW, ry, fontSize, Color::RAYWHITE);
+        ry = ry + lineStep;
+
+        this.drawRightLine(
+            "Mem: " + DebugOverlay::fmt2(this.vmLiveMb) + " MB / peak " + DebugOverlay::fmt2(this.vmPeakMb) + " MB",
+            screenW, ry, fontSize, Color::SKYBLUE
+        );
+        ry = ry + lineStep;
+
+        this.drawRightLine(
+            "Heap Live: " + this.vmLiveBytes + " B  blocks=" + this.vmLiveBlocks,
+            screenW, ry, fontSize, Color::SKYBLUE
+        );
+        ry = ry + lineStep + 4;
+
+        this.drawRightLine(
+            "Server: " + serverHost + ":" + serverPort + (isHost ? " (Integrated)" : " (Remote)"),
+            screenW, ry, fontSize, Color::YELLOW
+        );
+        ry = ry + lineStep;
+
+        this.drawRightLine(
+            "Status: " + (connected ? "CONNECTED" : "DISCONNECTED"),
+            screenW, ry, fontSize, connected ? Color::GREEN : Color::RED
+        );
+        ry = ry + lineStep;
+
+        this.drawRightLine("Ping: " + pingStr + "  TPS: " + Server::TICK_RATE_TPS, screenW, ry, fontSize, Color::RAYWHITE);
+        ry = ry + lineStep;
+
+        this.drawRightLine(
+            "Client ID: " + clientId + "  UUID: " + playerUuid,
+            screenW, ry, fontSize, Color::RAYWHITE
+        );
+        ry = ry + lineStep;
+
+        if (isHost && server != null) {
+            this.drawRightLine(
+                "Server Host: " + server.getBindHost() + ":" + server.getPort()
+                    + "  Clients: " + server.getClientCount(),
+                screenW, ry, fontSize, Color::SKYBLUE
+            );
+            ry = ry + lineStep;
+            this.drawRightLine(
+                "Server World: chunks=" + server.getServerChunkCount()
+                    + " anchors=" + server.getServerAnchorCount()
+                    + " entities=" + server.getServerEntityCount(),
+                screenW, ry, fontSize, Color::SKYBLUE
+            );
+            ry = ry + lineStep;
+        }
+    }
+}

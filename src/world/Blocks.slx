@@ -1,0 +1,523 @@
+package solixcube;
+
+import raylib.*;
+import solix.collections.HashMap;
+import solix.core.Exception;
+import solix.io.File;
+import solix.io.Resource;
+
+const float32 ATLAS_WIDTH = 1152.0f;
+const float32 ATLAS_HEIGHT = 1280.0f;
+const float32 ATLAS_TILE_SIZE = 128.0f;
+const float32 ATLAS_UV_PAD = 0.0005f;
+
+Vector3 BLOCK_DIMENSIONS = new Vector3(1.0f, 1.0f, 1.0f);
+
+public enum BLOCK_FACE { TOP, BOTTOM, LEFT, RIGHT, FRONT, BACK, NONE }
+
+public enum BLOCK_TYPE {
+    AIR,
+    DIRT,
+    GRASS,
+    STONE,
+    GREYSTONE,
+    COAL_ORE,
+    IRON_ORE,
+    DIAMOND_ORE,
+    EMERALD_ORE,
+    RUBY_ORE,
+    GRAVEL_DIRT,
+    GRAVEL_STONE,
+    SAND,
+    RED_SAND,
+    GREY_SAND,
+    SNOW,
+    SNOW_DIRT,
+    ICE,
+    WOOD,
+    RED_WOOD,
+    LOG,
+    BIRCH_LOG,
+    LEAVES,
+    ORANGE_LEAVES,
+    BRICK,
+    GREY_BRICK,
+    GLASS
+}
+
+public class FaceUV {
+    public float32 u0;
+    public float32 v0;
+    public float32 u1;
+    public float32 v1;
+
+    public FaceUV(float32 tileX, float32 tileY) {
+        this.u0 = (tileX / ATLAS_WIDTH) + ATLAS_UV_PAD;
+        this.v0 = (tileY / ATLAS_HEIGHT) + ATLAS_UV_PAD;
+        this.u1 = ((tileX + ATLAS_TILE_SIZE) / ATLAS_WIDTH) - ATLAS_UV_PAD;
+        this.v1 = ((tileY + ATLAS_TILE_SIZE) / ATLAS_HEIGHT) - ATLAS_UV_PAD;
+    }
+}
+
+// Shared block model definition (one instance per BLOCK_TYPE, reused by all Block instances).
+public class BlockModel {
+    public BLOCK_TYPE type;
+    public string name;
+    public bool isSolid;
+    public bool isTransparent;
+    public FaceUV[] faceUvs;
+    private Mesh unitMesh;
+
+    public BlockModel(BLOCK_TYPE type, string name, bool isSolid, bool isTransparent, FaceUV[] faceUvs) {
+        this.type = type;
+        this.name = name;
+        this.isSolid = isSolid;
+        this.isTransparent = isTransparent;
+        this.faceUvs = faceUvs;
+        this.unitMesh = null;
+    }
+
+    public FaceUV getFaceUV(BLOCK_FACE face) {
+        int32 idx = (int32)face;
+        if (idx < 0 || idx >= this.faceUvs.length) {
+            return this.faceUvs[0];
+        }
+        return this.faceUvs[idx];
+    }
+
+    public bool isOpaque() {
+        return this.isSolid && !this.isTransparent;
+    }
+
+    private void ensureUnitMesh() {
+        if (this.unitMesh != null || !this.isSolid || BlockModelRegistry::chunkMaterial == null) {
+            return;
+        }
+        float32[] verts = new float32[72];
+        float32[] uvs = new float32[48];
+        uint8[] cols = new uint8[96];
+
+        float32 x0 = 0.0f; float32 y0 = 0.0f; float32 z0 = 0.0f;
+        float32 x1 = BLOCK_DIMENSIONS.x;
+        float32 y1 = BLOCK_DIMENSIONS.y;
+        float32 z1 = BLOCK_DIMENSIONS.z;
+
+        BlockModel::writeQuad(verts, uvs, cols, 0, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, this.getFaceUV(BLOCK_FACE::TOP), (uint8)255);
+        BlockModel::writeQuad(verts, uvs, cols, 1, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, this.getFaceUV(BLOCK_FACE::BOTTOM), (uint8)165);
+        BlockModel::writeQuad(verts, uvs, cols, 2, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, this.getFaceUV(BLOCK_FACE::LEFT), (uint8)205);
+        BlockModel::writeQuad(verts, uvs, cols, 3, x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, this.getFaceUV(BLOCK_FACE::RIGHT), (uint8)205);
+        BlockModel::writeQuad(verts, uvs, cols, 4, x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, this.getFaceUV(BLOCK_FACE::FRONT), (uint8)230);
+        BlockModel::writeQuad(verts, uvs, cols, 5, x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, this.getFaceUV(BLOCK_FACE::BACK), (uint8)230);
+
+        Mesh mesh = new Mesh();
+        UploadMeshQuads(mesh, verts, uvs, cols, 24);
+        this.unitMesh = mesh;
+    }
+
+    private static void writeQuad(
+        float32[] verts,
+        float32[] uvs,
+        uint8[] cols,
+        int32 quadIdx,
+        float32 x0, float32 y0, float32 z0,
+        float32 x1, float32 y1, float32 z1,
+        float32 x2, float32 y2, float32 z2,
+        float32 x3, float32 y3, float32 z3,
+        FaceUV uv,
+        uint8 shade
+    ) {
+        int32 vo = quadIdx * 12;
+        verts[vo] = x0;     verts[vo + 1] = y0;  verts[vo + 2] = z0;
+        verts[vo + 3] = x1; verts[vo + 4] = y1;  verts[vo + 5] = z1;
+        verts[vo + 6] = x2; verts[vo + 7] = y2;  verts[vo + 8] = z2;
+        verts[vo + 9] = x3; verts[vo + 10] = y3; verts[vo + 11] = z3;
+
+        int32 uo = quadIdx * 8;
+        uvs[uo] = uv.u0;     uvs[uo + 1] = uv.v1;
+        uvs[uo + 2] = uv.u1; uvs[uo + 3] = uv.v1;
+        uvs[uo + 4] = uv.u1; uvs[uo + 5] = uv.v0;
+        uvs[uo + 6] = uv.u0; uvs[uo + 7] = uv.v0;
+
+        int32 co = quadIdx * 16;
+        uint8 alpha = (uint8)255;
+        cols[co] = shade;      cols[co + 1] = shade;  cols[co + 2] = shade;  cols[co + 3] = alpha;
+        cols[co + 4] = shade;  cols[co + 5] = shade;  cols[co + 6] = shade;  cols[co + 7] = alpha;
+        cols[co + 8] = shade;  cols[co + 9] = shade;  cols[co + 10] = shade; cols[co + 11] = alpha;
+        cols[co + 12] = shade; cols[co + 13] = shade; cols[co + 14] = shade; cols[co + 15] = alpha;
+    }
+
+    public void render(Vector3 position) {
+        if (!this.isSolid || BlockModelRegistry::chunkMaterial == null) {
+            return;
+        }
+        this.ensureUnitMesh();
+        if (this.unitMesh != null) {
+            Matrix transform = MatrixTranslate(position.x, position.y, position.z);
+            DrawMesh(this.unitMesh, BlockModelRegistry::chunkMaterial, transform);
+        }
+    }
+
+    public void unloadGpu() {
+        if (this.unitMesh != null) {
+            UnloadMesh(this.unitMesh);
+            this.unitMesh = null;
+        }
+    }
+}
+
+// Loads shared BlockModel definitions once per world session.
+// Headless servers call init(true) to populate metadata without touching OpenGL.
+public class BlockModelRegistry {
+    public static Texture2D texture = null;
+    public static Material chunkMaterial = null;
+    public static bool metadataInitialized = false;
+    public static bool gpuInitialized = false;
+    public static HashMap<int32, BlockModel> models = null;
+    public static BlockModel[] modelsById = new BlockModel[32];
+    public static bool[] opaqueById = new bool[32];
+    private static Mutex<int32> initLock = new Mutex<int32>(0);
+
+    private static FaceUV[] makeUniformFaces(float32 tileX, float32 tileY) {
+        FaceUV uv = new FaceUV(tileX, tileY);
+        return [uv, uv, uv, uv, uv, uv];
+    }
+
+    private static FaceUV[] makeTopBottomSideFaces(
+        float32 topX,
+        float32 topY,
+        float32 bottomX,
+        float32 bottomY,
+        float32 sideX,
+        float32 sideY
+    ) {
+        FaceUV topUv = new FaceUV(topX, topY);
+        FaceUV bottomUv = new FaceUV(bottomX, bottomY);
+        FaceUV sideUv = new FaceUV(sideX, sideY);
+        return [topUv, bottomUv, sideUv, sideUv, sideUv, sideUv];
+    }
+
+    private static void register(BLOCK_TYPE type, string name, bool isSolid, bool isTransparent, FaceUV[] faceUvs) {
+        int32 id = (int32)type;
+        BlockModel model = new BlockModel(type, name, isSolid, isTransparent, faceUvs);
+        BlockModelRegistry::models.put(id, model);
+        if (id >= 0 && id < BlockModelRegistry::modelsById.length) {
+            BlockModelRegistry::modelsById[id] = model;
+            BlockModelRegistry::opaqueById[id] = isSolid && !isTransparent;
+        }
+    }
+
+    public static string faceName(BLOCK_FACE face) {
+        if (face == BLOCK_FACE::TOP) { return "TOP"; }
+        if (face == BLOCK_FACE::BOTTOM) { return "BOTTOM"; }
+        if (face == BLOCK_FACE::LEFT) { return "LEFT"; }
+        if (face == BLOCK_FACE::RIGHT) { return "RIGHT"; }
+        if (face == BLOCK_FACE::FRONT) { return "FRONT"; }
+        if (face == BLOCK_FACE::BACK) { return "BACK"; }
+        return "NONE";
+    }
+
+    public static void init(bool headless) {
+        Logger::debug("BlockModelRegistry", "init(headless=" + headless + ") meta=" + BlockModelRegistry::metadataInitialized + " gpu=" + BlockModelRegistry::gpuInitialized);
+        WriteLock<int32> guard = BlockModelRegistry::initLock.write_lock();
+        if (!BlockModelRegistry::metadataInitialized) {
+            BlockModelRegistry::models = new HashMap<int32, BlockModel>();
+            BlockModelRegistry::register(BLOCK_TYPE::AIR, "air", false, true, BlockModelRegistry::makeUniformFaces(0.0f, 0.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::DIRT, "dirt", true, false, BlockModelRegistry::makeUniformFaces(896.0f, 640.0f));
+            BlockModelRegistry::register(
+                BLOCK_TYPE::GRASS,
+                "grass",
+                true,
+                false,
+                BlockModelRegistry::makeTopBottomSideFaces(768.0f, 128.0f, 896.0f, 640.0f, 896.0f, 512.0f)
+            );
+            BlockModelRegistry::register(BLOCK_TYPE::STONE, "stone", true, false, BlockModelRegistry::makeUniformFaces(384.0f, 512.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::GREYSTONE, "greystone", true, false, BlockModelRegistry::makeUniformFaces(640.0f, 896.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::COAL_ORE, "coal_ore", true, false, BlockModelRegistry::makeUniformFaces(384.0f, 128.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::IRON_ORE, "iron_ore", true, false, BlockModelRegistry::makeUniformFaces(384.0f, 384.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::DIAMOND_ORE, "diamond_ore", true, false, BlockModelRegistry::makeUniformFaces(256.0f, 1152.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::EMERALD_ORE, "emerald_ore", true, false, BlockModelRegistry::makeUniformFaces(512.0f, 128.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::RUBY_ORE, "ruby_ore", true, false, BlockModelRegistry::makeUniformFaces(640.0f, 768.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::GRAVEL_DIRT, "gravel_dirt", true, false, BlockModelRegistry::makeUniformFaces(768.0f, 0.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::GRAVEL_STONE, "gravel_stone", true, false, BlockModelRegistry::makeUniformFaces(640.0f, 1152.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::SAND, "sand", true, false, BlockModelRegistry::makeUniformFaces(384.0f, 768.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::RED_SAND, "red_sand", true, false, BlockModelRegistry::makeUniformFaces(512.0f, 384.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::GREY_SAND, "grey_sand", true, false, BlockModelRegistry::makeUniformFaces(640.0f, 1024.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::SNOW, "snow", true, false, BlockModelRegistry::makeUniformFaces(384.0f, 640.0f));
+            BlockModelRegistry::register(
+                BLOCK_TYPE::SNOW_DIRT,
+                "snow_dirt",
+                true,
+                false,
+                BlockModelRegistry::makeTopBottomSideFaces(384.0f, 640.0f, 896.0f, 640.0f, 896.0f, 256.0f)
+            );
+            BlockModelRegistry::register(BLOCK_TYPE::ICE, "ice", true, true, BlockModelRegistry::makeUniformFaces(640.0f, 384.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::WOOD, "wood", true, false, BlockModelRegistry::makeUniformFaces(0.0f, 128.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::RED_WOOD, "red_wood", true, false, BlockModelRegistry::makeUniformFaces(0.0f, 0.0f));
+            BlockModelRegistry::register(
+                BLOCK_TYPE::LOG,
+                "log",
+                true,
+                false,
+                BlockModelRegistry::makeTopBottomSideFaces(0.0f, 1152.0f, 128.0f, 256.0f, 128.0f, 0.0f)
+            );
+            BlockModelRegistry::register(
+                BLOCK_TYPE::BIRCH_LOG,
+                "birch_log",
+                true,
+                false,
+                BlockModelRegistry::makeTopBottomSideFaces(0.0f, 896.0f, 128.0f, 256.0f, 0.0f, 1024.0f)
+            );
+            BlockModelRegistry::register(BLOCK_TYPE::LEAVES, "leaves", true, true, BlockModelRegistry::makeUniformFaces(640.0f, 128.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::ORANGE_LEAVES, "orange_leaves", true, true, BlockModelRegistry::makeUniformFaces(640.0f, 0.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::BRICK, "brick", true, false, BlockModelRegistry::makeUniformFaces(1024.0f, 384.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::GREY_BRICK, "grey_brick", true, false, BlockModelRegistry::makeUniformFaces(512.0f, 256.0f));
+            BlockModelRegistry::register(BLOCK_TYPE::GLASS, "glass", true, true, BlockModelRegistry::makeUniformFaces(768.0f, 1152.0f));
+            BlockModelRegistry::metadataInitialized = true;
+            Logger::info("BlockModelRegistry", "Registered 27 shared BlockModel definitions");
+        }
+
+        if (!headless && !BlockModelRegistry::gpuInitialized) {
+            Logger::info("BlockModelRegistry", "Loading atlas texture 'textures/spritesheet_tiles.png'...");
+            int8[] rawBytes = File::read_all_bytes(Resource::get_path("textures/spritesheet_tiles.png").data);
+            uint8[] atlasBytes = new uint8[rawBytes.length];
+            int32 idx = 0;
+            while (idx < rawBytes.length) {
+                atlasBytes[idx] = (uint8)rawBytes[idx];
+                idx = idx + 1;
+            }
+            Image atlasImage = LoadImageFromMemory(".png", atlasBytes, (int32)atlasBytes.length);
+            BlockModelRegistry::texture = LoadTextureFromImage(atlasImage);
+            UnloadImage(atlasImage);
+            if (BlockModelRegistry::texture.id == (uint32)0) {
+                guard.unlock();
+                throw new Exception("Failed to load block atlas texture from memory");
+            }
+            BlockModelRegistry::chunkMaterial = LoadMaterialDefault();
+            SetMaterialTexture(
+                BlockModelRegistry::chunkMaterial,
+                (int32)MaterialMapIndex::MATERIAL_MAP_ALBEDO,
+                BlockModelRegistry::texture
+            );
+            BlockModelRegistry::gpuInitialized = true;
+            Logger::info("BlockModelRegistry", "Atlas texture loaded (id=" + BlockModelRegistry::texture.id + ")");
+        }
+        guard.unlock();
+    }
+
+    public static BlockModel getModel(BLOCK_TYPE type) {
+        return BlockModelRegistry::getModelById((int32)type);
+    }
+
+    public static BlockModel getModelById(int32 id) {
+        if (!BlockModelRegistry::metadataInitialized) {
+            BlockModelRegistry::init(true);
+        }
+        if (id >= 0 && id < BlockModelRegistry::modelsById.length) {
+            return BlockModelRegistry::modelsById[id];
+        }
+        if (!BlockModelRegistry::models.contains_key(id)) {
+            return null;
+        }
+        return BlockModelRegistry::models.get(id);
+    }
+}
+
+public class BlockRaycastHitResult {
+    public Block block;
+    public BLOCK_FACE face;
+    public Vector3 position;
+    public float32 distance;
+
+    public BlockRaycastHitResult(Block block, BLOCK_FACE face, Vector3 position, float32 distance) {
+        this.block = block;
+        this.face = face;
+        this.position = position;
+        this.distance = distance;
+    }
+}
+
+// Each Block instance is unique and implements Node, composed of a shared BlockModel.
+public abstract class Block implements Node {
+    protected BlockModel model;
+    public Vector3 position;
+    public bool[] visibleFaces;
+
+    public Block(BlockModel model, Vector3 position) {
+        this.model = model;
+        this.position = (position != null) ? position : new Vector3(0.0f, 0.0f, 0.0f);
+        this.visibleFaces = [true, true, true, true, true, true];
+    }
+
+    public BlockModel getModel() {
+        return this.model;
+    }
+
+    public BLOCK_TYPE getType() {
+        if (this.model == null) {
+            return BLOCK_TYPE::AIR;
+        }
+        return this.model.type;
+    }
+
+    public bool isSolid() {
+        return this.model != null && this.model.isSolid;
+    }
+
+    public bool isOpaque() {
+        return this.model != null && this.model.isOpaque();
+    }
+
+    public virtual void update(Application app) {
+    }
+
+    public virtual void render(Application app) {
+        if (this.model != null) {
+            this.model.render(this.position);
+        }
+    }
+}
+
+public class AirBlock extends Block {
+    public AirBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::AIR), position) {}
+    public override void render(Application app) {}
+}
+
+public class DirtBlock extends Block {
+    public DirtBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::DIRT), position) {}
+}
+
+public class GrassBlock extends Block {
+    public GrassBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::GRASS), position) {}
+}
+
+public class StoneBlock extends Block {
+    public StoneBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::STONE), position) {}
+}
+
+public class GreystoneBlock extends Block {
+    public GreystoneBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::GREYSTONE), position) {}
+}
+
+public class CoalOreBlock extends Block {
+    public CoalOreBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::COAL_ORE), position) {}
+}
+
+public class IronOreBlock extends Block {
+    public IronOreBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::IRON_ORE), position) {}
+}
+
+public class DiamondOreBlock extends Block {
+    public DiamondOreBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::DIAMOND_ORE), position) {}
+}
+
+public class EmeraldOreBlock extends Block {
+    public EmeraldOreBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::EMERALD_ORE), position) {}
+}
+
+public class RubyOreBlock extends Block {
+    public RubyOreBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::RUBY_ORE), position) {}
+}
+
+public class GravelDirtBlock extends Block {
+    public GravelDirtBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::GRAVEL_DIRT), position) {}
+}
+
+public class GravelStoneBlock extends Block {
+    public GravelStoneBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::GRAVEL_STONE), position) {}
+}
+
+public class SandBlock extends Block {
+    public SandBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::SAND), position) {}
+}
+
+public class RedSandBlock extends Block {
+    public RedSandBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::RED_SAND), position) {}
+}
+
+public class GreySandBlock extends Block {
+    public GreySandBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::GREY_SAND), position) {}
+}
+
+public class SnowBlock extends Block {
+    public SnowBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::SNOW), position) {}
+}
+
+public class SnowDirtBlock extends Block {
+    public SnowDirtBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::SNOW_DIRT), position) {}
+}
+
+public class IceBlock extends Block {
+    public IceBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::ICE), position) {}
+}
+
+public class WoodBlock extends Block {
+    public WoodBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::WOOD), position) {}
+}
+
+public class RedWoodBlock extends Block {
+    public RedWoodBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::RED_WOOD), position) {}
+}
+
+public class LogBlock extends Block {
+    public LogBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::LOG), position) {}
+}
+
+public class BirchLogBlock extends Block {
+    public BirchLogBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::BIRCH_LOG), position) {}
+}
+
+public class LeavesBlock extends Block {
+    public LeavesBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::LEAVES), position) {}
+}
+
+public class OrangeLeavesBlock extends Block {
+    public OrangeLeavesBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::ORANGE_LEAVES), position) {}
+}
+
+public class BrickBlock extends Block {
+    public BrickBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::BRICK), position) {}
+}
+
+public class GreyBrickBlock extends Block {
+    public GreyBrickBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::GREY_BRICK), position) {}
+}
+
+public class GlassBlock extends Block {
+    public GlassBlock(Vector3 position) : super(BlockModelRegistry::getModel(BLOCK_TYPE::GLASS), position) {}
+}
+
+public class BlockFactory {
+    public static Block create(BLOCK_TYPE type, Vector3 position) {
+        return BlockFactory::createById((int32)type, position);
+    }
+
+    public static Block createById(int32 id, Vector3 position) {
+        if (id == (int32)BLOCK_TYPE::DIRT) { return new DirtBlock(position); }
+        if (id == (int32)BLOCK_TYPE::GRASS) { return new GrassBlock(position); }
+        if (id == (int32)BLOCK_TYPE::STONE) { return new StoneBlock(position); }
+        if (id == (int32)BLOCK_TYPE::GREYSTONE) { return new GreystoneBlock(position); }
+        if (id == (int32)BLOCK_TYPE::COAL_ORE) { return new CoalOreBlock(position); }
+        if (id == (int32)BLOCK_TYPE::IRON_ORE) { return new IronOreBlock(position); }
+        if (id == (int32)BLOCK_TYPE::DIAMOND_ORE) { return new DiamondOreBlock(position); }
+        if (id == (int32)BLOCK_TYPE::EMERALD_ORE) { return new EmeraldOreBlock(position); }
+        if (id == (int32)BLOCK_TYPE::RUBY_ORE) { return new RubyOreBlock(position); }
+        if (id == (int32)BLOCK_TYPE::GRAVEL_DIRT) { return new GravelDirtBlock(position); }
+        if (id == (int32)BLOCK_TYPE::GRAVEL_STONE) { return new GravelStoneBlock(position); }
+        if (id == (int32)BLOCK_TYPE::SAND) { return new SandBlock(position); }
+        if (id == (int32)BLOCK_TYPE::RED_SAND) { return new RedSandBlock(position); }
+        if (id == (int32)BLOCK_TYPE::GREY_SAND) { return new GreySandBlock(position); }
+        if (id == (int32)BLOCK_TYPE::SNOW) { return new SnowBlock(position); }
+        if (id == (int32)BLOCK_TYPE::SNOW_DIRT) { return new SnowDirtBlock(position); }
+        if (id == (int32)BLOCK_TYPE::ICE) { return new IceBlock(position); }
+        if (id == (int32)BLOCK_TYPE::WOOD) { return new WoodBlock(position); }
+        if (id == (int32)BLOCK_TYPE::RED_WOOD) { return new RedWoodBlock(position); }
+        if (id == (int32)BLOCK_TYPE::LOG) { return new LogBlock(position); }
+        if (id == (int32)BLOCK_TYPE::BIRCH_LOG) { return new BirchLogBlock(position); }
+        if (id == (int32)BLOCK_TYPE::LEAVES) { return new LeavesBlock(position); }
+        if (id == (int32)BLOCK_TYPE::ORANGE_LEAVES) { return new OrangeLeavesBlock(position); }
+        if (id == (int32)BLOCK_TYPE::BRICK) { return new BrickBlock(position); }
+        if (id == (int32)BLOCK_TYPE::GREY_BRICK) { return new GreyBrickBlock(position); }
+        if (id == (int32)BLOCK_TYPE::GLASS) { return new GlassBlock(position); }
+        return new AirBlock(position);
+    }
+}

@@ -1,0 +1,108 @@
+package solixcube;
+
+import raylib.*;
+
+public class JoinPromptState implements State {
+    private string[] hostBuffer;
+    private bool editingHost;
+    private string[] portBuffer;
+    private bool editingPort;
+    private string errorMessage;
+
+    public JoinPromptState() {
+        this.hostBuffer = new string[1];
+        this.hostBuffer[0] = "127.0.0.1";
+        this.editingHost = true;
+
+        this.portBuffer = new string[1];
+        this.portBuffer[0] = "25565";
+        this.editingPort = false;
+
+        this.errorMessage = "";
+    }
+
+    public string stateName() {
+        return "JoinPromptState";
+    }
+
+    public void onPush(Application app) {}
+    public void onPop(Application app) {}
+    public void onEnter(Application app) {}
+    public void onExit(Application app) {}
+
+    public bool isTransparent() {
+        return true;
+    }
+
+    public bool blocksUpdate() {
+        return true;
+    }
+
+    public void update(Application app) {
+        if (IsKeyPressed(KeyboardKey::KEY_ESCAPE)) {
+            Logger::info("UI", "JoinPrompt: cancelled via ESC");
+            app.popState();
+        }
+    }
+
+    public void render(Application app) {
+        float32 width = (float32)GetScreenWidth();
+        float32 height = (float32)GetScreenHeight();
+        MenuUi::drawDimBackdrop(width, height);
+
+        Rectangle panel = MenuUi::centeredRect(width, height, 440.0f, 270.0f);
+        if (GuiWindowBox(panel, "Join Server") != 0) {
+            Logger::info("UI", "JoinPrompt: closed via window box");
+            app.popState();
+            return;
+        }
+
+        float32 x = panel.x + 24.0f;
+        float32 y = panel.y + 42.0f;
+        float32 fieldW = panel.width - 48.0f;
+
+        GuiLabel(new Rectangle(x, y, fieldW, 24.0f), "Server IP");
+        y = y + 26.0f;
+        if (GuiTextBox(new Rectangle(x, y, fieldW, 34.0f), this.hostBuffer, 128, this.editingHost) != 0) {
+            this.editingHost = !this.editingHost;
+            if (this.editingHost) {
+                this.editingPort = false;
+            }
+        }
+        y = y + 44.0f;
+
+        GuiLabel(new Rectangle(x, y, fieldW, 24.0f), "Port");
+        y = y + 26.0f;
+        if (GuiTextBox(new Rectangle(x, y, fieldW, 34.0f), this.portBuffer, 16, this.editingPort) != 0) {
+            this.editingPort = !this.editingPort;
+            if (this.editingPort) {
+                this.editingHost = false;
+            }
+        }
+        y = y + 40.0f;
+
+        if (this.errorMessage != "") {
+            GuiLabel(new Rectangle(x, y, fieldW, 22.0f), this.errorMessage);
+        }
+        y = y + 26.0f;
+
+        float32 btnW = (fieldW - 16.0f) * 0.5f;
+        if (GuiButton(new Rectangle(x, y, btnW, 38.0f), "Cancel") != 0) {
+            Logger::info("UI", "JoinPrompt: clicked Cancel");
+            app.popState();
+        }
+        if (GuiButton(new Rectangle(x + btnW + 16.0f, y, btnW, 38.0f), "Connect") != 0) {
+            int32 port = MenuUi::parsePort(this.portBuffer[0], MenuUi::DEFAULT_PORT);
+            if (port < 0) {
+                this.errorMessage = "Invalid port (1-65535)";
+                Logger::error("UI", "JoinPrompt: invalid port '" + this.portBuffer[0] + "'");
+                return;
+            }
+            string host = MenuUi::cleanText(this.hostBuffer[0], "127.0.0.1");
+            Logger::info("UI", "JoinPrompt: connecting to " + host + ":" + port);
+            // Pop prompt and switch MainMenuState -> GameState (remote client mode).
+            app.popState();
+            app.switchState(new GameState(host, port));
+        }
+    }
+}

@@ -1,0 +1,428 @@
+package solixcube;
+
+import raylib.*;
+import solix.collections.List;
+import solix.core.Exception;
+import solix.io.Path;
+import solix.time.Instant;
+
+public class GameState implements State {
+    private bool isHost;
+    private Path saveFilePath;
+    private string serverHost;
+    private int32 serverPort;
+
+    private Server server;
+    private Thread serverThread;
+    private Client client;
+    private World world;
+    private MyPlayer localPlayer;
+    private DebugOverlay debugOverlay;
+    private TerminalOverlay terminal;
+
+    private Instant lastPingSent;
+    private string statusMessage;
+    private bool active;
+    private bool cursorLocked;
+
+    // Host mode: starts an attached headless Server on a background thread (20 TPS)
+    // and automatically connects this GameState's Client to 127.0.0.1:<port>.
+    public GameState(Path saveFilePath, int32 port) {
+        this.isHost = true;
+        this.saveFilePath = saveFilePath;
+        this.serverHost = "127.0.0.1";
+        this.serverPort = port;
+        this.server = null;
+        this.serverThread = null;
+        this.client = null;
+        this.world = null;
+        this.localPlayer = null;
+        this.debugOverlay = new DebugOverlay();
+        this.terminal = new TerminalOverlay();
+        this.lastPingSent = Instant::now();
+        this.statusMessage = "Starting host server...";
+        this.active = false;
+        this.cursorLocked = false;
+    }
+
+    // Remote client mode: connects directly to <host>:<port> without starting a local Server.
+    public GameState(string host, int32 port) {
+        this.isHost = false;
+        this.saveFilePath = null;
+        this.serverHost = host;
+        this.serverPort = port;
+        this.server = null;
+        this.serverThread = null;
+        this.client = null;
+        this.world = null;
+        this.localPlayer = null;
+        this.debugOverlay = new DebugOverlay();
+        this.terminal = new TerminalOverlay();
+        this.lastPingSent = Instant::now();
+        this.statusMessage = "Connecting to server...";
+        this.active = false;
+        this.cursorLocked = false;
+    }
+
+    private void setCursorLocked(bool locked) {
+        if (this.cursorLocked == locked) {
+            return;
+        }
+        this.cursorLocked = locked;
+        if (locked) {
+            DisableCursor();
+            if (this.localPlayer != null) {
+                this.localPlayer.skipMouseFrames = 2;
+            }
+        } else {
+            EnableCursor();
+        }
+    }
+
+    public string stateName() {
+        return "GameState";
+    }
+
+    public bool hostMode() {
+        return this.isHost;
+    }
+
+    public bool blocksUpdate() {
+        return true;
+    }
+
+    public bool isTransparent() {
+        return false;
+    }
+
+    private void processInboundPackets() {
+        if (this.client == null || this.world == null) {
+            return;
+        }
+        List<Packet> batch = this.client.drainInbound();
+        if (batch == null) {
+            return;
+        }
+        int64 myUuid = (this.localPlayer != null) ? this.localPlayer.uuid : 0L;
+
+        int32 idx = 0;
+        while (idx < batch.size()) {
+            Packet pkt = batch.get(idx);
+            switch (pkt.packetType()) {
+                case PacketType::ENTITY_SYNC_BATCH:
+                    EntitySyncBatchPacket syncBatch = (EntitySyncBatchPacket)pkt;
+                    if (syncBatch != null) {
+                        int32 eIdx = 0;
+                        while (eIdx < syncBatch.entries.size()) {
+                            EntitySyncEntry entry = syncBatch.entries.get(eIdx);
+                            if (entry.uuid != myUuid) {
+                                Entity existing = this.world.getChunkManager().getEntityByUuid(entry.uuid);
+                                if (existing == null) {
+                                    existing = Entity::createByType(entry.entityType, entry.uuid, entry.ownerClientId, false);
+                                    existing.applySyncSnapshot(entry.data);
+                                    this.world.getChunkManager().registerEntity(existing);
+                                    Logger::info("World", "Spawned remote entity uuid=" + entry.uuid);
+                                } else {
+                                    existing.applySyncSnapshot(entry.data);
+                                }
+                            }
+                            eIdx = eIdx + 1;
+                        }
+                    }
+                    break;
+
+                case PacketType::ENTITY_DESPAWN:
+                    EntityDespawnPacket despawn = (EntityDespawnPacket)pkt;
+                    if (despawn != null && despawn.entityUuid != myUuid) {
+                        this.world.getChunkManager().unregisterEntity(despawn.entityUuid);
+                        Logger::info("World", "Despawned remote entity uuid=" + despawn.entityUuid);
+                    }
+                    break;
+
+                case PacketType::PLAYER_TELEPORT:
+                    PlayerTeleportPacket tp = (PlayerTeleportPacket)pkt;
+                    if (tp != null && this.localPlayer != null && tp.entityUuid == myUuid) {
+                        this.localPlayer.teleportTo(tp.position, tp.hasOrientation, tp.yaw, tp.pitch);
+                        string tpMsg = "Teleported to (" + tp.position.x + ", " + tp.position.y + ", " + tp.position.z + ")";
+                        Logger::info("World", tpMsg);
+                        if (this.terminal != null) {
+                            this.terminal.addSystem(tpMsg, false);
+                        }
+                    }
+                    break;
+
+                case PacketType::COMMAND_RESPONSE:
+                    CommandResponsePacket cmdResp = (CommandResponsePacket)pkt;
+                    if (cmdResp != null) {
+                        if (cmdResp.ok) {
+                            Logger::info("Command", cmdResp.message);
+                        } else {
+                            Logger::error("Command", cmdResp.message);
+                        }
+                        if (this.terminal != null) {
+                            this.terminal.addSystem(cmdResp.message, !cmdResp.ok);
+                        }
+                    }
+                    break;
+
+                case PacketType::CHAT_BROADCAST:
+                    ChatBroadcastPacket chat = (ChatBroadcastPacket)pkt;
+                    if (chat != null && this.terminal != null) {
+                        if (chat.senderClientId == 0L) {
+                            this.terminal.addSystem(chat.message, false);
+                        } else {
+                            this.terminal.addChat(chat.senderName, chat.message);
+                        }
+                    }
+                    break;
+
+                case PacketType::ANCHOR_LIST_RESPONSE:
+                    AnchorListResponsePacket ancList = (AnchorListResponsePacket)pkt;
+                    if (ancList != null && this.terminal != null) {
+                        this.terminal.addSystem("Anchors (" + ancList.anchors.size() + "):", false);
+                        int32 ai = 0;
+                        while (ai < ancList.anchors.size()) {
+                            AnchorInfoEntry a = ancList.anchors.get(ai);
+                            this.terminal.addMessage(
+                                "  #" + a.id + " pos=(" + a.position.x + ", " + a.position.y + ", " + a.position.z + ") r=" + a.radius,
+                                Color::SKYBLUE
+                            );
+                            ai = ai + 1;
+                        }
+                    }
+                    break;
+
+                case PacketType::SERVER_INFO_RESPONSE:
+                    ServerInfoResponsePacket info = (ServerInfoResponsePacket)pkt;
+                    if (info != null && this.terminal != null) {
+                        this.terminal.addMessage(
+                            "Server: TPS=" + info.tickRateTps
+                                + " clients=" + info.clientCount
+                                + " chunks=" + info.loadedChunks
+                                + " anchors=" + info.anchorCount
+                                + " entities=" + info.entityCount,
+                            Color::SKYBLUE
+                        );
+                        this.terminal.addMessage(
+                            "Spawn: (" + info.spawnPosition.x + ", " + info.spawnPosition.y + ", " + info.spawnPosition.z + ") anchor=#" + info.spawnAnchorId,
+                            Color::SKYBLUE
+                        );
+                    }
+                    break;
+
+                case PacketType::LIST_PLAYERS_RESPONSE:
+                    ListPlayersResponsePacket pList = (ListPlayersResponsePacket)pkt;
+                    if (pList != null && this.terminal != null) {
+                        this.terminal.addSystem("Players (" + pList.players.size() + "):", false);
+                        int32 pi = 0;
+                        while (pi < pList.players.size()) {
+                            PlayerInfoEntry p = pList.players.get(pi);
+                            this.terminal.addMessage(
+                                "  #" + p.clientId + " uuid=" + p.entityUuid
+                                    + " pos=(" + p.position.x + ", " + p.position.y + ", " + p.position.z + ")"
+                                    + " r=" + p.viewRadius,
+                                Color::SKYBLUE
+                            );
+                            pi = pi + 1;
+                        }
+                    }
+                    break;
+
+                case PacketType::BLOCK_UPDATE:
+                    BlockUpdatePacket blockUpd = (BlockUpdatePacket)pkt;
+                    if (blockUpd != null) {
+                        this.world.getChunkManager().setBlockId(blockUpd.bx, blockUpd.by, blockUpd.bz, blockUpd.blockId, false);
+                    }
+                    break;
+
+                default:
+                    break;
+            }
+            idx = idx + 1;
+        }
+    }
+
+    public void onPush(Application app) {
+        Logger::info("GameState", "Session start (isHost=" + this.isHost + " target=" + this.serverHost + ":" + this.serverPort + ")");
+
+        if (this.isHost) {
+            this.server = new Server("127.0.0.1", this.serverPort, this.saveFilePath);
+            Server serverRef = this.server;
+            this.serverThread = new Thread("solixcube-server", () => {
+                serverRef.start();
+            });
+            this.serverThread.start();
+            Logger::debug("GameState", "Launched local server thread");
+            // Server builds its world (hundreds of chunks) before binding; wait until it is listening.
+            int32 serverWaits = 0;
+            while (!this.server.isRunning() && serverWaits < 1200) {
+                Thread::sleep(25L);
+                serverWaits = serverWaits + 1;
+            }
+            if (!this.server.isRunning()) {
+                Logger::error("GameState", "Local server failed to start within 30s");
+            }
+        }
+
+        this.client = new Client(this.serverHost, this.serverPort);
+        bool ok = this.client.connectWithRetry(this.isHost ? 60 : 1, 50L);
+        if (ok) {
+            this.statusMessage = "Connected to " + this.serverHost + ":" + this.serverPort;
+            // Wait briefly for CONNECT_RESPONSE with authoritative playerEntityUuid + spawnPosition.
+            int32 waits = 0;
+            while (!this.client.hasSpawnInfo() && waits < 40) {
+                Thread::sleep(15L);
+                waits = waits + 1;
+            }
+            this.client.sendPing();
+            this.lastPingSent = Instant::now();
+        } else {
+            this.statusMessage = "Failed to connect to " + this.serverHost + ":" + this.serverPort;
+        }
+
+        this.world = new World((int64)ChunkGenerator::DEFAULT_SEED, this.saveFilePath, false);
+
+        Vector3 spawn = this.world.getSpawnPosition();
+        int64 playerUuid = 1L;
+        int64 ownerId = 0L;
+        if (this.client != null && this.client.hasSpawnInfo()) {
+            spawn = this.client.getSpawnPosition();
+            playerUuid = this.client.getPlayerEntityUuid();
+            ownerId = this.client.getClientId();
+        }
+
+        Vector3 eyeStart = new Vector3(spawn.x, spawn.y + 2.0f, spawn.z);
+        this.localPlayer = new MyPlayer(playerUuid, ownerId, eyeStart, this.world, this.client);
+        this.localPlayer.attachWorld(this.world);
+        if (this.client != null && this.client.isConnected()) {
+            this.client.queuePlayerSync(new PlayerSyncPacket(this.localPlayer.uuid, this.localPlayer.serialize()));
+        }
+        Logger::info("GameState", "Spawned MyPlayer uuid=" + playerUuid + " at chunk (" + this.localPlayer.chunkX + ", " + this.localPlayer.chunkZ + ")");
+    }
+
+    public void onPop(Application app) {
+        Logger::info("GameState", "Session teardown");
+        this.setCursorLocked(false);
+
+        if (this.localPlayer != null) {
+            this.localPlayer.detachWorld();
+            this.localPlayer = null;
+        }
+
+        if (this.world != null) {
+            this.world.shutdown();
+            this.world = null;
+        }
+
+        if (this.client != null) {
+            this.client.disconnect();
+            this.client = null;
+        }
+
+        if (this.server != null) {
+            this.server.stop();
+        }
+        if (this.serverThread != null) {
+            try {
+                this.serverThread.join();
+            } catch (Exception ex) {
+                Logger::error("GameState", "Failed waiting for server thread: " + ex.get_message());
+            }
+            this.serverThread = null;
+        }
+        this.server = null;
+    }
+
+    public void onEnter(Application app) {
+        this.active = true;
+        this.setCursorLocked(this.terminal == null || !this.terminal.isOpen());
+        Logger::debug("GameState", "Entered foreground (active=true)");
+    }
+
+    public void onExit(Application app) {
+        this.active = false;
+        this.setCursorLocked(false);
+        Logger::debug("GameState", "Left foreground (active=false)");
+    }
+
+    public void update(Application app) {
+        bool termHandled = (this.terminal != null) ? this.terminal.updateInput(this.client, this.localPlayer) : false;
+        bool termOpen = (this.terminal != null && this.terminal.isOpen());
+        if (this.localPlayer != null) {
+            this.localPlayer.inputLocked = termOpen;
+        }
+        this.setCursorLocked(this.active && !termOpen);
+
+        if (!termOpen && !termHandled && IsKeyPressed(KeyboardKey::KEY_ESCAPE)) {
+            Logger::info("UI", "GameState: open PauseState via ESC");
+            app.pushState(new PauseState());
+            return;
+        }
+
+        this.processInboundPackets();
+
+        if (this.world != null) {
+            this.world.getChunkManager().updateEntities(app);
+            this.world.update(app);
+        }
+
+        if (this.client != null && this.client.isConnected()) {
+            if ((!termOpen && IsKeyPressed(KeyboardKey::KEY_P)) || this.lastPingSent.elapsed_millis() >= 2000L) {
+                this.client.sendPing();
+                this.lastPingSent = Instant::now();
+            }
+        }
+    }
+
+    public void render(Application app) {
+        ClearBackground(new Color((uint8)120, (uint8)175, (uint8)235, (uint8)255));
+
+        if (this.localPlayer != null && this.localPlayer.camera != null && this.world != null) {
+            BeginMode3D(this.localPlayer.camera);
+            this.world.renderWithCamera(app, this.localPlayer.camera.position, this.localPlayer.lookDirection());
+            if (this.localPlayer.currentTarget != null) {
+                BlockHit hit = this.localPlayer.currentTarget;
+                Vector3 center = new Vector3(
+                    ((float32)hit.bx + 0.5f) * BLOCK_DIMENSIONS.x,
+                    ((float32)hit.by + 0.5f) * BLOCK_DIMENSIONS.y,
+                    ((float32)hit.bz + 0.5f) * BLOCK_DIMENSIONS.z
+                );
+                DrawCubeWires(center, BLOCK_DIMENSIONS.x + 0.02f, BLOCK_DIMENSIONS.y + 0.02f, BLOCK_DIMENSIONS.z + 0.02f, Color::BLACK);
+            }
+            EndMode3D();
+        }
+
+        // Crosshair + selected block indicator (only when terminal is closed).
+        if (this.localPlayer != null && (this.terminal == null || !this.terminal.isOpen())) {
+            int32 cx = GetScreenWidth() / 2;
+            int32 cy = GetScreenHeight() / 2;
+            DrawLine(cx - 7, cy, cx + 7, cy, Color::RAYWHITE);
+            DrawLine(cx, cy - 7, cx, cy + 7, Color::RAYWHITE);
+            BlockModel sel = BlockModelRegistry::getModelById((int32)this.localPlayer.selectedBlockId);
+            if (sel != null) {
+                string selLabel = "Block: " + sel.name + "  [LMB Break | RMB/E Place | 1-9 Select | /fly]";
+                int32 lw = MeasureText(selLabel, 14);
+                int32 lx = (GetScreenWidth() - lw) / 2;
+                int32 ly = GetScreenHeight() - 28;
+                DrawRectangle(lx - 6, ly - 3, lw + 12, 20, new Color((uint8)0, (uint8)0, (uint8)0, (uint8)120));
+                DrawText(selLabel, lx, ly, 14, Color::RAYWHITE);
+            }
+        }
+
+        if (this.localPlayer != null && this.localPlayer.showDebug) {
+            this.debugOverlay.renderDebug(
+                this.localPlayer,
+                this.world,
+                this.client,
+                this.server,
+                this.isHost,
+                this.serverHost,
+                this.serverPort
+            );
+        }
+
+        if (this.terminal != null) {
+            this.terminal.renderTerminal();
+        }
+    }
+}

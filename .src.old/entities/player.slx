@@ -2,6 +2,8 @@ package solixcube;
 import raylib.*;
 import solix.core.String;
 import solix.math.Math;
+import solix.system.Vm;
+import solix.system.VmMetrics;
 
 public class Player implements Node {
     Camera3D camera;
@@ -9,6 +11,10 @@ public class Player implements Node {
     public bool god_mode = false;
     public int32 selected_block_id = (int32)BlockType::GRASS;
     public float32 fly_speed = 14.0f;
+    int64 vm_live_mb = 0L;
+    int64 vm_peak_mb = 0L;
+    int64 vm_live_blocks = 0L;
+    float32 mem_refresh_accum = 0.25f;
 
     public Player(Vector3 position) {
         this.camera = new Camera3D();
@@ -91,8 +97,17 @@ public class Player implements Node {
             app.chunks.findBlock(pos, dir);
 
         int32 top_y = this.god_mode ? 104 : 8;
-        int32 panel_height = hit != null ? 196 : 160;
+        int32 panel_height = hit != null ? 214 : 178;
         DrawRectangle(8, top_y, 520, panel_height, new Color((uint8)0, (uint8)0, (uint8)0, (uint8)170));
+
+        this.mem_refresh_accum = this.mem_refresh_accum + GetFrameTime();
+        if (this.mem_refresh_accum >= 0.25f) {
+            this.mem_refresh_accum = 0.0f;
+            VmMetrics vm_metrics = Vm::metrics();
+            this.vm_live_mb = vm_metrics.heap_live_bytes / 1048576L;
+            this.vm_peak_mb = vm_metrics.heap_peak_bytes / 1048576L;
+            this.vm_live_blocks = vm_metrics.heap_live_blocks;
+        }
 
         int32 y = top_y + 8;
         int32 step = 18;
@@ -130,6 +145,12 @@ public class Player implements Node {
 
         DrawText(
             "Mesh: faces=" + total_faces + " blocks=" + total_blocks,
+            16, y, font_size, Color::SKYBLUE
+        );
+        y = y + step;
+
+        DrawText(
+            "VM Mem: live=" + this.vm_live_mb + " MB  peak=" + this.vm_peak_mb + " MB  blocks=" + this.vm_live_blocks,
             16, y, font_size, Color::SKYBLUE
         );
         y = y + step;

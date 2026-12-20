@@ -1,0 +1,17 @@
+package solixcube;
+import raylib.*;
+import solix.core.String;
+import solix.math.Math;
+import solix.system.Vm;
+import solix.system.VmMetrics;
+
+class DebugOverlay implements Node {
+
+    public void render(solixcube::Application app) {
+        // TODO: implement
+    }
+
+    public void update(solixcube::Application app) {
+        // TODO: implement
+    }
+}

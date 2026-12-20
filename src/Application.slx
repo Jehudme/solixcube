@@ -1,0 +1,253 @@
+package solixcube;
+
+import raylib.*;
+import solix.collections.List;
+
+enum StateOpKind {
+    PUSH = 1,
+    POP = 2,
+    SWITCH = 3,
+    REPLACE_ALL = 4
+}
+
+class PendingStateOp {
+    public StateOpKind kind;
+    public State state;
+
+    public PendingStateOp(StateOpKind kind, State state) {
+        this.kind = kind;
+        this.state = state;
+    }
+}
+
+public class Application {
+    private List<State> states;
+    private List<PendingStateOp> pendingOps;
+    private bool running;
+    private int32 screenWidth;
+    private int32 screenHeight;
+    private string title;
+
+    public Application() {
+        this.states = new List<State>();
+        this.pendingOps = new List<PendingStateOp>();
+        this.running = false;
+        this.screenWidth = 1280;
+        this.screenHeight = 720;
+        this.title = "SolixCube";
+    }
+
+    public Application(int32 screenWidth, int32 screenHeight, string title) {
+        this.states = new List<State>();
+        this.pendingOps = new List<PendingStateOp>();
+        this.running = false;
+        this.screenWidth = screenWidth;
+        this.screenHeight = screenHeight;
+        this.title = title;
+    }
+
+    private string stackSummary() {
+        string out = "[";
+        int32 idx = 0;
+        while (idx < this.states.size()) {
+            if (idx > 0) {
+                out = out + ", ";
+            }
+            out = out + this.states.get(idx).stateName();
+            idx = idx + 1;
+        }
+        return out + "]";
+    }
+
+    public void pushState(State state) {
+        if (state != null) {
+            Logger::debug("State", "queue PUSH " + state.stateName());
+            this.pendingOps.add(new PendingStateOp(StateOpKind::PUSH, state));
+        }
+    }
+
+    public void popState() {
+        Logger::debug("State", "queue POP");
+        this.pendingOps.add(new PendingStateOp(StateOpKind::POP, null));
+    }
+
+    public void switchState(State state) {
+        if (state != null) {
+            Logger::debug("State", "queue SWITCH " + state.stateName());
+            this.pendingOps.add(new PendingStateOp(StateOpKind::SWITCH, state));
+        }
+    }
+
+    public void replaceAll(State state) {
+        if (state != null) {
+            Logger::debug("State", "queue REPLACE_ALL " + state.stateName());
+            this.pendingOps.add(new PendingStateOp(StateOpKind::REPLACE_ALL, state));
+        }
+    }
+
+    public void quit() {
+        Logger::info("App", "Quit requested");
+        this.running = false;
+    }
+
+    public void run() {
+        Logger::info("App", "Initializing window " + this.screenWidth + "x" + this.screenHeight + " ('" + this.title + "')");
+        InitWindow(this.screenWidth, this.screenHeight, this.title);
+        SetExitKey(KeyboardKey::KEY_NULL);
+        SetTargetFPS(0);
+
+        // raygui 5.0 style initialization must run after InitWindow().
+        GuiLoadStyleDefault();
+        GuiSetStyle(GuiControl::DEFAULT, GuiDefaultProperty::TEXT_SIZE, 20);
+        Logger::debug("App", "raygui default style initialized");
+
+        this.running = true;
+        this.pushState(new MainMenuState());
+        this.applyPendingOps();
+
+        while (this.running && !WindowShouldClose() && this.states.size() > 0) {
+            this.updateStack();
+            this.renderStack();
+            this.applyPendingOps();
+        }
+
+        this.shutdown();
+    }
+
+    private void updateStack() {
+        int32 idx = this.states.size() - 1;
+        while (idx >= 0) {
+            State current = this.states.get(idx);
+            current.update(this);
+            if (current.blocksUpdate()) {
+                break;
+            }
+            idx = idx - 1;
+        }
+    }
+
+    private void renderStack() {
+        int32 count = this.states.size();
+        int32 startIdx = count - 1;
+        while (startIdx > 0) {
+            if (!this.states.get(startIdx).isTransparent()) {
+                break;
+            }
+            startIdx = startIdx - 1;
+        }
+
+        BeginDrawing();
+        ClearBackground(Color::RAYWHITE);
+
+        int32 idx = startIdx;
+        while (idx < count) {
+            if (idx < count - 1) {
+                GuiLock();
+            } else {
+                GuiUnlock();
+            }
+            this.states.get(idx).render(this);
+            idx = idx + 1;
+        }
+        GuiUnlock();
+
+        EndDrawing();
+    }
+
+    private void applyPendingOps() {
+        int32 idx = 0;
+        while (idx < this.pendingOps.size()) {
+            PendingStateOp op = this.pendingOps.get(idx);
+            switch (op.kind) {
+                case StateOpKind::PUSH:
+                    if (this.states.size() > 0) {
+                        State prevTop = this.states.get(this.states.size() - 1);
+                        Logger::debug("State", "onExit " + prevTop.stateName() + " (covered by " + op.state.stateName() + ")");
+                        prevTop.onExit(this);
+                    }
+                    this.states.add(op.state);
+                    Logger::debug("State", "onPush " + op.state.stateName());
+                    op.state.onPush(this);
+                    Logger::debug("State", "onEnter " + op.state.stateName());
+                    op.state.onEnter(this);
+                    Logger::info("State", "PUSH " + op.state.stateName() + " -> stack=" + this.stackSummary());
+                    break;
+
+                case StateOpKind::POP:
+                    if (this.states.size() > 0) {
+                        State popped = this.states.remove_at(this.states.size() - 1);
+                        Logger::debug("State", "onExit " + popped.stateName());
+                        popped.onExit(this);
+                        Logger::debug("State", "onPop " + popped.stateName());
+                        popped.onPop(this);
+                        if (this.states.size() > 0) {
+                            State revealed = this.states.get(this.states.size() - 1);
+                            Logger::debug("State", "onEnter " + revealed.stateName() + " (revealed)");
+                            revealed.onEnter(this);
+                        }
+                        Logger::info("State", "POP " + popped.stateName() + " -> stack=" + this.stackSummary());
+                    }
+                    break;
+
+                case StateOpKind::SWITCH:
+                    if (this.states.size() > 0) {
+                        State oldTop = this.states.remove_at(this.states.size() - 1);
+                        Logger::debug("State", "onExit " + oldTop.stateName() + " (switched to " + op.state.stateName() + ")");
+                        oldTop.onExit(this);
+                        Logger::debug("State", "onPop " + oldTop.stateName());
+                        oldTop.onPop(this);
+                    }
+                    this.states.add(op.state);
+                    Logger::debug("State", "onPush " + op.state.stateName());
+                    op.state.onPush(this);
+                    Logger::debug("State", "onEnter " + op.state.stateName());
+                    op.state.onEnter(this);
+                    Logger::info("State", "SWITCH -> " + op.state.stateName() + " -> stack=" + this.stackSummary());
+                    break;
+
+                case StateOpKind::REPLACE_ALL:
+                    int32 topIndex = this.states.size() - 1;
+                    while (this.states.size() > 0) {
+                        int32 curIndex = this.states.size() - 1;
+                        State removed = this.states.remove_at(curIndex);
+                        if (curIndex == topIndex) {
+                            Logger::debug("State", "onExit " + removed.stateName());
+                            removed.onExit(this);
+                        }
+                        Logger::debug("State", "onPop " + removed.stateName());
+                        removed.onPop(this);
+                    }
+                    this.states.add(op.state);
+                    Logger::debug("State", "onPush " + op.state.stateName());
+                    op.state.onPush(this);
+                    Logger::debug("State", "onEnter " + op.state.stateName());
+                    op.state.onEnter(this);
+                    Logger::info("State", "REPLACE_ALL -> " + op.state.stateName() + " -> stack=" + this.stackSummary());
+                    break;
+
+                default:
+                    break;
+            }
+            idx = idx + 1;
+        }
+        this.pendingOps.clear();
+    }
+
+    private void shutdown() {
+        Logger::info("App", "Shutting down (stack=" + this.stackSummary() + ")");
+        int32 topIndex = this.states.size() - 1;
+        while (this.states.size() > 0) {
+            int32 curIndex = this.states.size() - 1;
+            State removed = this.states.remove_at(curIndex);
+            if (curIndex == topIndex) {
+                Logger::debug("State", "onExit " + removed.stateName());
+                removed.onExit(this);
+            }
+            Logger::debug("State", "onPop " + removed.stateName());
+            removed.onPop(this);
+        }
+        this.pendingOps.clear();
+        CloseWindow();
+        Logger::info("App", "Shutdown complete");
+    }
+}

@@ -1,0 +1,21 @@
+package solixcube;
+
+import solix.io.Console;
+
+public class Logger {
+    public static bool DEBUG_ENABLED = true;
+
+    public static void info(string tag, string message) {
+        Console::println("[INFO][" + tag + "] " + message);
+    }
+
+    public static void debug(string tag, string message) {
+        if (Logger::DEBUG_ENABLED) {
+            Console::println("[DEBUG][" + tag + "] " + message);
+        }
+    }
+
+    public static void error(string tag, string message) {
+        Console::println("[ERROR][" + tag + "] " + message);
+    }
+}

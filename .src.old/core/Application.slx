@@ -42,12 +42,3 @@ class Application implements Node {
         this.chunks.update(this);
     }
 }
-
-public class Main {
-    public static int32 main() {
-        Application app = new Application();
-        app.run();
-        
-        return 0;
-    }
-}

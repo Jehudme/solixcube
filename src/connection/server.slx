@@ -1,0 +1,1138 @@
+package solixcube;
+
+import raylib.*;
+import solix.collections.HashMap;
+import solix.collections.List;
+import solix.core.Exception;
+import solix.core.String;
+import solix.io.Path;
+import solix.net.TcpListener;
+import solix.net.TcpStream;
+import solix.time.Instant;
+
+class ClientStatusState {
+    public int32 statusCode;
+    public Instant connectedAt;
+
+    public ClientStatusState() {
+        this.statusCode = 0;
+        this.connectedAt = Instant::now();
+    }
+}
+
+class IncomingPacket {
+    public int64 clientId;
+    public Packet packet;
+
+    public IncomingPacket(int64 clientId, Packet packet) {
+        this.clientId = clientId;
+        this.packet = packet;
+    }
+}
+
+public class ClientHandle {
+    public enum Status { PENDING, CONNECTED, DISCONNECTED }
+
+    private int64 id;
+    private TcpStream stream;
+    private Mutex<int32> writeLock;
+    private Mutex<ClientStatusState> stateLock;
+    private Thread readerThread;
+
+    // Server-side authoritative player entity and moving ChunkAnchor for interest sync.
+    public int64 playerEntityUuid;
+    public int64 anchorId;
+    public float32 viewRadius;
+    public HashMap<int64, bool> knownEntityIds;
+
+    public ClientHandle(int64 id, TcpStream stream) {
+        this.id = id;
+        this.stream = stream;
+        this.writeLock = new Mutex<int32>(0);
+        this.stateLock = new Mutex<ClientStatusState>(new ClientStatusState());
+        this.readerThread = null;
+        this.playerEntityUuid = 0L;
+        this.anchorId = 0L;
+        this.viewRadius = World::SPAWN_ANCHOR_RADIUS;
+        this.knownEntityIds = new HashMap<int64, bool>();
+    }
+
+    public int64 getId() {
+        return this.id;
+    }
+
+    public Status getStatus() {
+        WriteLock<ClientStatusState> guard = this.stateLock.write_lock();
+        int32 code = guard.get().statusCode;
+        guard.unlock();
+        if (code == 1) {
+            return Status::CONNECTED;
+        }
+        if (code == 2) {
+            return Status::DISCONNECTED;
+        }
+        return Status::PENDING;
+    }
+
+    public void markConnected() {
+        WriteLock<ClientStatusState> guard = this.stateLock.write_lock();
+        guard.get().statusCode = 1;
+        guard.get().connectedAt = Instant::now();
+        guard.unlock();
+    }
+
+    public void markDisconnected() {
+        WriteLock<ClientStatusState> guard = this.stateLock.write_lock();
+        guard.get().statusCode = 2;
+        guard.unlock();
+    }
+
+    public bool isDisconnected() {
+        return this.getStatus() == Status::DISCONNECTED;
+    }
+
+    public bool isConnected() {
+        return this.getStatus() == Status::CONNECTED;
+    }
+
+    public void setReaderThread(Thread thread) {
+        this.readerThread = thread;
+    }
+
+    public void joinReader() {
+        if (this.readerThread != null) {
+            try {
+                this.readerThread.join();
+            } catch (Exception ex) {
+            }
+            this.readerThread = null;
+        }
+    }
+
+    // Automatically runs packet.serialize() and writes the framed packet to this client's stream.
+    public bool send(Packet packet) {
+        if (packet == null || this.stream == null || this.stream.socket_id <= 0) {
+            return false;
+        }
+        SerializedPacket raw = packet.serialize();
+        WriteLock<int32> guard = this.writeLock.write_lock();
+        bool ok = PacketWire::writeFrame(this.stream, raw);
+        guard.unlock();
+        return ok;
+    }
+
+    public Packet receive() {
+        if (this.stream == null || this.stream.socket_id <= 0) {
+            this.markDisconnected();
+            return null;
+        }
+        bool[] closed = new bool[1];
+        SerializedPacket raw = PacketWire::readFrame(this.stream, closed);
+        if (closed[0]) {
+            this.disconnect();
+            return null;
+        }
+        if (raw == null) {
+            return null;
+        }
+        return Packet::decode(raw);
+    }
+
+    public void disconnect() {
+        this.markDisconnected();
+        WriteLock<int32> guard = this.writeLock.write_lock();
+        if (this.stream != null && this.stream.socket_id > 0) {
+            this.stream.close();
+        }
+        this.stream = null;
+        guard.unlock();
+    }
+}
+
+class ServerSharedState {
+    public bool running;
+    public bool stopRequested;
+    public List<TcpStream> pendingSockets;
+    public List<IncomingPacket> inbox;
+
+    public ServerSharedState() {
+        this.running = false;
+        this.stopRequested = false;
+        this.pendingSockets = new List<TcpStream>();
+        this.inbox = new List<IncomingPacket>();
+    }
+}
+
+// Headless-capable server with immediate packet I/O and a steady 20 TPS simulation + entity sync tick.
+public class Server {
+    public static int32 TICK_RATE_TPS = 20;
+    public static int64 TICK_INTERVAL_MS = 50L;
+    public static float32 MIN_ANCHOR_RADIUS = 16.0f;
+    public static float32 MAX_ANCHOR_RADIUS = 1024.0f;
+    public static int32 MAX_CHAT_LENGTH = 512;
+
+    private string bindHost;
+    private int32 port;
+    private Path saveFilePath;
+    private int64 nextClientId;
+    private int64 nextEntityUuid;
+
+    private TcpListener listener;
+    private Thread acceptThread;
+    private Mutex<ServerSharedState> sharedLock;
+    private HashMap<int64, ClientHandle> clients;
+    private World world;
+    private Atomic<int32> clientCount;
+    private Atomic<int32> serverChunkCount;
+    private Atomic<int32> serverAnchorCount;
+    private Atomic<int32> serverEntityCount;
+
+    public Server(int32 port, Path saveFilePath) {
+        this.bindHost = "127.0.0.1";
+        this.port = port;
+        this.saveFilePath = saveFilePath;
+        this.nextClientId = 1L;
+        this.nextEntityUuid = 1000L;
+        this.listener = null;
+        this.acceptThread = null;
+        this.sharedLock = new Mutex<ServerSharedState>(new ServerSharedState());
+        this.clients = new HashMap<int64, ClientHandle>();
+        this.world = null;
+        this.clientCount = new Atomic<int32>(0);
+        this.serverChunkCount = new Atomic<int32>(0);
+        this.serverAnchorCount = new Atomic<int32>(0);
+        this.serverEntityCount = new Atomic<int32>(0);
+    }
+
+    public Server(string bindHost, int32 port, Path saveFilePath) {
+        this.bindHost = bindHost;
+        this.port = port;
+        this.saveFilePath = saveFilePath;
+        this.nextClientId = 1L;
+        this.nextEntityUuid = 1000L;
+        this.listener = null;
+        this.acceptThread = null;
+        this.sharedLock = new Mutex<ServerSharedState>(new ServerSharedState());
+        this.clients = new HashMap<int64, ClientHandle>();
+        this.world = null;
+        this.clientCount = new Atomic<int32>(0);
+        this.serverChunkCount = new Atomic<int32>(0);
+        this.serverAnchorCount = new Atomic<int32>(0);
+        this.serverEntityCount = new Atomic<int32>(0);
+    }
+
+    public World getWorld() {
+        return this.world;
+    }
+
+    public string getBindHost() {
+        return this.bindHost;
+    }
+
+    public int32 getPort() {
+        return this.port;
+    }
+
+    public int32 getClientCount() {
+        return this.clientCount.load();
+    }
+
+    public int32 getServerChunkCount() {
+        return this.serverChunkCount.load();
+    }
+
+    public int32 getServerAnchorCount() {
+        return this.serverAnchorCount.load();
+    }
+
+    public int32 getServerEntityCount() {
+        return this.serverEntityCount.load();
+    }
+
+    public bool isRunning() {
+        WriteLock<ServerSharedState> guard = this.sharedLock.write_lock();
+        bool active = guard.get().running;
+        guard.unlock();
+        return active;
+    }
+
+    public void start() {
+        // Initialize world before binding TCP so clients never connect before spawn chunks exist.
+        this.world = new World((int64)ChunkGenerator::DEFAULT_SEED, this.saveFilePath, true);
+
+        WriteLock<ServerSharedState> preBindGuard = this.sharedLock.write_lock();
+        if (preBindGuard.get().stopRequested) {
+            preBindGuard.unlock();
+            this.world.shutdown();
+            this.world = null;
+            return;
+        }
+        preBindGuard.unlock();
+
+        string bindAddr = this.bindHost + ":" + this.port;
+        try {
+            this.listener = TcpListener::bind(bindAddr);
+        } catch (Exception ex) {
+            Logger::error("Server", "Failed to bind " + bindAddr + ": " + ex.get_message());
+            this.world.shutdown();
+            this.world = null;
+            return;
+        }
+
+        WriteLock<ServerSharedState> startGuard = this.sharedLock.write_lock();
+        startGuard.get().running = true;
+        startGuard.unlock();
+
+        Server selfRef = this;
+        this.acceptThread = new Thread("solixcube-server-accept", () => {
+            selfRef.acceptLoop();
+        });
+        this.acceptThread.start();
+
+        Logger::info("Server", "Listening on " + bindAddr + " at " + Server::TICK_RATE_TPS + " TPS (instant ping echo)");
+
+        Instant nextTick = Instant::now();
+        while (this.isRunning()) {
+            this.adoptPendingConnections();
+            this.drainInbox();
+            this.removeDisconnectedClients();
+
+            if (nextTick.elapsed_millis() >= Server::TICK_INTERVAL_MS) {
+                this.tick();
+                nextTick = Instant::now();
+            }
+
+            Thread::sleep(2L);
+        }
+
+        this.cleanup();
+        Logger::info("Server", "Stopped.");
+    }
+
+    public void stop() {
+        WriteLock<ServerSharedState> guard = this.sharedLock.write_lock();
+        guard.get().stopRequested = true;
+        if (!guard.get().running) {
+            guard.unlock();
+            return;
+        }
+        guard.get().running = false;
+        guard.unlock();
+
+        try {
+            TcpStream wake = TcpStream::connect_timeout("127.0.0.1:" + this.port, 200);
+            wake.close();
+        } catch (Exception ex) {
+        }
+
+        if (this.listener != null) {
+            this.listener.close();
+        }
+    }
+
+    private void acceptLoop() {
+        while (this.isRunning()) {
+            try {
+                TcpStream incoming = this.listener.accept();
+                if (!this.isRunning()) {
+                    incoming.close();
+                    break;
+                }
+                incoming.set_write_timeout(500);
+
+                WriteLock<ServerSharedState> guard = this.sharedLock.write_lock();
+                guard.get().pendingSockets.add(incoming);
+                guard.unlock();
+            } catch (Exception ex) {
+                if (!this.isRunning()) {
+                    break;
+                }
+            }
+        }
+    }
+
+    private void adoptPendingConnections() {
+        List<TcpStream> incomingList = new List<TcpStream>();
+
+        WriteLock<ServerSharedState> guard = this.sharedLock.write_lock();
+        List<TcpStream> queue = guard.get().pendingSockets;
+        int32 idx = 0;
+        while (idx < queue.size()) {
+            incomingList.add(queue.get(idx));
+            idx = idx + 1;
+        }
+        queue.clear();
+        guard.unlock();
+
+        int32 adoptIdx = 0;
+        while (adoptIdx < incomingList.size()) {
+            TcpStream sock = incomingList.get(adoptIdx);
+            int64 newId = this.nextClientId;
+            this.nextClientId = this.nextClientId + 1L;
+            ClientHandle handle = new ClientHandle(newId, sock);
+            this.clients.put(newId, handle);
+            this.clientCount.store(this.clients.size());
+            Logger::info("Server", "Client #" + newId + " accepted (status: PENDING)");
+
+            Server selfRef = this;
+            ClientHandle handleRef = handle;
+            Thread reader = new Thread("solixcube-client-" + newId, () => {
+                selfRef.clientReadLoop(handleRef);
+            });
+            handle.setReaderThread(reader);
+            reader.start();
+
+            adoptIdx = adoptIdx + 1;
+        }
+    }
+
+    private void clientReadLoop(ClientHandle handle) {
+        while (this.isRunning() && !handle.isDisconnected()) {
+            Packet pkt = handle.receive();
+            if (pkt == null) {
+                continue;
+            }
+
+            if (pkt.packetType() == PacketType::PING_REQUEST) {
+                PingPacket pingReq = (PingPacket)pkt;
+                if (pingReq != null) {
+                    Logger::debug("Server", "Client #" + handle.getId() + " -> PING_REQUEST #" + pingReq.sequence + " (echoing PING_RESPONSE)");
+                    handle.send(pingReq.toResponse(handle.getId()));
+                }
+                continue;
+            }
+
+            if (pkt.packetType() == PacketType::PING_RESPONSE) {
+                PingPacket pingResp = (PingPacket)pkt;
+                if (pingResp != null) {
+                    int64 nowNanos = Instant::now().to_nanoseconds();
+                    float64 rttMs = ((float64)(nowNanos - pingResp.sentTimeNanos)) / 1000000.0;
+                    Logger::info("Server", "Client #" + handle.getId() + " -> PING_RESPONSE #" + pingResp.sequence + " (" + rttMs + " ms)");
+                }
+                continue;
+            }
+
+            if (pkt.packetType() == PacketType::DISCONNECT_REQUEST) {
+                Logger::info("Server", "Client #" + handle.getId() + " -> DISCONNECT_REQUEST (status: DISCONNECTED)");
+                handle.send(new DisconnectPacket(handle.getId()));
+                handle.disconnect();
+                break;
+            }
+
+            WriteLock<ServerSharedState> guard = this.sharedLock.write_lock();
+            guard.get().inbox.add(new IncomingPacket(handle.getId(), pkt));
+            guard.unlock();
+        }
+    }
+
+    private void drainInbox() {
+        List<IncomingPacket> batch = new List<IncomingPacket>();
+
+        WriteLock<ServerSharedState> guard = this.sharedLock.write_lock();
+        List<IncomingPacket> queue = guard.get().inbox;
+        int32 idx = 0;
+        while (idx < queue.size()) {
+            batch.add(queue.get(idx));
+            idx = idx + 1;
+        }
+        queue.clear();
+        guard.unlock();
+
+        int32 procIdx = 0;
+        while (procIdx < batch.size()) {
+            IncomingPacket item = batch.get(procIdx);
+            ClientHandle handle = this.getClient(item.clientId);
+            if (handle != null && !handle.isDisconnected()) {
+                this.handlePacket(handle, item.packet);
+            }
+            procIdx = procIdx + 1;
+        }
+    }
+
+    private void removeDisconnectedClients() {
+        List<int64> clientIds = this.clients.keys();
+        List<int64> toRemove = new List<int64>();
+
+        int32 idx = 0;
+        while (idx < clientIds.size()) {
+            int64 cid = clientIds.get(idx);
+            ClientHandle handle = this.clients.get(cid);
+            if (handle != null && handle.isDisconnected()) {
+                toRemove.add(cid);
+            }
+            idx = idx + 1;
+        }
+
+        int32 remIdx = 0;
+        while (remIdx < toRemove.size()) {
+            int64 deadId = toRemove.get(remIdx);
+            ClientHandle deadHandle = this.getClient(deadId);
+            if (deadHandle != null) {
+                deadHandle.joinReader();
+                this.despawnClientPlayer(deadHandle);
+            }
+            this.clients.remove(deadId);
+            this.clientCount.store(this.clients.size());
+            Logger::info("Server", "Client #" + deadId + " removed (status: DISCONNECTED)");
+            remIdx = remIdx + 1;
+        }
+    }
+
+    private void despawnClientPlayer(ClientHandle handle) {
+        int64 deadUuid = handle.playerEntityUuid;
+        if (deadUuid > 0L && this.world != null) {
+            this.world.getChunkManager().unregisterEntity(deadUuid);
+            handle.playerEntityUuid = 0L;
+        }
+        if (handle.anchorId > 0L && this.world != null) {
+            this.world.getChunkManager().removeAnchor(handle.anchorId);
+            handle.anchorId = 0L;
+        }
+
+        if (deadUuid > 0L) {
+            ChatBroadcastPacket leaveMsg = new ChatBroadcastPacket(0L, "", "Player #" + handle.getId() + " left the world");
+            List<int64> ids = this.clients.keys();
+            int32 idx = 0;
+            while (idx < ids.size()) {
+                ClientHandle other = this.getClient(ids.get(idx));
+                if (other != null && other.getId() != handle.getId()) {
+                    if (other.knownEntityIds.contains_key(deadUuid)) {
+                        other.knownEntityIds.remove(deadUuid);
+                        other.send(new EntityDespawnPacket(deadUuid));
+                    }
+                    if (other.isConnected() && !other.isDisconnected()) {
+                        other.send(leaveMsg);
+                    }
+                }
+                idx = idx + 1;
+            }
+        }
+    }
+
+    private void handlePacket(ClientHandle handle, Packet packet) {
+        switch (packet.packetType()) {
+            case PacketType::CONNECT_REQUEST:
+                handle.markConnected();
+                int64 uuid = this.nextEntityUuid;
+                this.nextEntityUuid = this.nextEntityUuid + 1L;
+                handle.playerEntityUuid = uuid;
+
+                Vector3 spawnPos = (this.world != null) ? this.world.getSpawnPosition() : new Vector3(0.0f, 14.0f, 0.0f);
+                if (this.world != null) {
+                    Player serverPlayer = new Player(uuid, handle.getId(), new Vector3(spawnPos.x, spawnPos.y, spawnPos.z), true);
+                    this.world.getChunkManager().registerEntity(serverPlayer);
+                    handle.anchorId = this.world.getChunkManager().createAnchor(
+                        new Vector3(spawnPos.x, spawnPos.y, spawnPos.z),
+                        handle.viewRadius,
+                        null
+                    );
+                }
+
+                Logger::info(
+                    "Server",
+                    "Client #" + handle.getId() + " -> CONNECT_REQUEST (PENDING -> CONNECTED), spawned Player uuid=" + uuid
+                );
+                ConnectPacket ack = new ConnectPacket(handle.getId(), uuid, spawnPos);
+                handle.send(ack);
+                this.broadcastConnected(new ChatBroadcastPacket(0L, "", "Player #" + handle.getId() + " joined the world"));
+                break;
+
+            case PacketType::PLAYER_SYNC_PUSH:
+                PlayerSyncPacket sync = (PlayerSyncPacket)packet;
+                if (sync != null && sync.entityUuid == handle.playerEntityUuid && this.world != null) {
+                    Entity ent = this.world.getChunkManager().getEntityByUuid(handle.playerEntityUuid);
+                    if (ent != null) {
+                        int32 oldCx = ent.chunkX;
+                        int32 oldCz = ent.chunkZ;
+                        ent.deserialize(sync.entityData);
+                        ent.dirty = true;
+                        ent.updateServer(this.world);
+                        if (handle.anchorId > 0L && (ent.chunkX != oldCx || ent.chunkZ != oldCz)) {
+                            this.world.getChunkManager().setAnchorPosition(handle.anchorId, ent.position);
+                        }
+                    }
+                }
+                break;
+
+            case PacketType::DISCONNECT_REQUEST:
+                Logger::info("Server", "Client #" + handle.getId() + " -> DISCONNECT_REQUEST (status: DISCONNECTED)");
+                handle.disconnect();
+                break;
+
+            case PacketType::ANCHOR_CREATE_REQUEST:
+                this.handleAnchorCreate(handle, (AnchorCreateRequestPacket)packet);
+                break;
+
+            case PacketType::ANCHOR_REMOVE_REQUEST:
+                this.handleAnchorRemove(handle, (AnchorRemoveRequestPacket)packet);
+                break;
+
+            case PacketType::ANCHOR_SET_POSITION_REQUEST:
+                this.handleAnchorSetPosition(handle, (AnchorSetPositionRequestPacket)packet);
+                break;
+
+            case PacketType::ANCHOR_SET_RADIUS_REQUEST:
+                this.handleAnchorSetRadius(handle, (AnchorSetRadiusRequestPacket)packet);
+                break;
+
+            case PacketType::ANCHOR_LIST_REQUEST:
+                this.handleAnchorList(handle, (AnchorListRequestPacket)packet);
+                break;
+
+            case PacketType::SET_SPAWN_REQUEST:
+                this.handleSetSpawn(handle, (SetSpawnRequestPacket)packet);
+                break;
+
+            case PacketType::TELEPORT_PLAYER_REQUEST:
+                this.handleTeleportPlayer(handle, (TeleportPlayerRequestPacket)packet);
+                break;
+
+            case PacketType::SET_VIEW_RADIUS_REQUEST:
+                this.handleSetViewRadius(handle, (SetViewRadiusRequestPacket)packet);
+                break;
+
+            case PacketType::SERVER_INFO_REQUEST:
+                this.handleServerInfo(handle, (ServerInfoRequestPacket)packet);
+                break;
+
+            case PacketType::LIST_PLAYERS_REQUEST:
+                this.handleListPlayers(handle, (ListPlayersRequestPacket)packet);
+                break;
+
+            case PacketType::CHAT_SEND_REQUEST:
+                this.handleChatSend(handle, (ChatMessagePacket)packet);
+                break;
+
+            case PacketType::BLOCK_SET_REQUEST:
+                this.handleBlockSet(handle, (BlockSetRequestPacket)packet);
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    private bool requireConnectedWorld(ClientHandle handle, int64 requestId) {
+        if (!handle.isConnected()) {
+            handle.send(new CommandResponsePacket(requestId, false, 0L, "Client is not connected"));
+            return false;
+        }
+        if (this.world == null) {
+            handle.send(new CommandResponsePacket(requestId, false, 0L, "Server world is not initialized"));
+            return false;
+        }
+        return true;
+    }
+
+    private static bool isValidRadius(float32 radius) {
+        return radius >= Server::MIN_ANCHOR_RADIUS && radius <= Server::MAX_ANCHOR_RADIUS;
+    }
+
+    private ClientHandle findClientByEntityUuid(int64 entityUuid) {
+        if (entityUuid <= 0L) {
+            return null;
+        }
+        List<int64> ids = this.clients.keys();
+        int32 idx = 0;
+        while (idx < ids.size()) {
+            ClientHandle candidate = this.getClient(ids.get(idx));
+            if (candidate != null && candidate.playerEntityUuid == entityUuid) {
+                return candidate;
+            }
+            idx = idx + 1;
+        }
+        return null;
+    }
+
+    private void handleAnchorCreate(ClientHandle handle, AnchorCreateRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        if (!Server::isValidRadius(req.radius)) {
+            handle.send(new CommandResponsePacket(
+                req.requestId,
+                false,
+                0L,
+                "Invalid radius " + req.radius + " (expected " + Server::MIN_ANCHOR_RADIUS + ".." + Server::MAX_ANCHOR_RADIUS + ")"
+            ));
+            return;
+        }
+        int64 anchorId = this.world.getChunkManager().createAnchor(req.position, req.radius, null);
+        Logger::info(
+            "Server",
+            "Client #" + handle.getId() + " -> ANCHOR_CREATE_REQUEST created anchor #" + anchorId + " radius=" + req.radius
+        );
+        handle.send(new CommandResponsePacket(req.requestId, true, anchorId, "Created anchor #" + anchorId));
+    }
+
+    private void handleAnchorRemove(ClientHandle handle, AnchorRemoveRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        ChunkManagement cm = this.world.getChunkManager();
+        if (!cm.hasAnchor(req.anchorId)) {
+            handle.send(new CommandResponsePacket(req.requestId, false, req.anchorId, "Anchor #" + req.anchorId + " not found"));
+            return;
+        }
+        if (req.anchorId == this.world.getSpawnAnchorId()) {
+            handle.send(new CommandResponsePacket(req.requestId, false, req.anchorId, "Cannot remove spawn anchor"));
+            return;
+        }
+        if (this.isPlayerAnchor(req.anchorId)) {
+            handle.send(new CommandResponsePacket(req.requestId, false, req.anchorId, "Cannot remove an active player anchor"));
+            return;
+        }
+        cm.removeAnchor(req.anchorId);
+        Logger::info("Server", "Client #" + handle.getId() + " -> ANCHOR_REMOVE_REQUEST removed anchor #" + req.anchorId);
+        handle.send(new CommandResponsePacket(req.requestId, true, req.anchorId, "Removed anchor #" + req.anchorId));
+    }
+
+    private bool isPlayerAnchor(int64 anchorId) {
+        if (anchorId <= 0L) {
+            return false;
+        }
+        List<int64> ids = this.clients.keys();
+        int32 idx = 0;
+        while (idx < ids.size()) {
+            ClientHandle candidate = this.getClient(ids.get(idx));
+            if (candidate != null && candidate.anchorId == anchorId) {
+                return true;
+            }
+            idx = idx + 1;
+        }
+        return false;
+    }
+
+    private void handleAnchorSetPosition(ClientHandle handle, AnchorSetPositionRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        ChunkManagement cm = this.world.getChunkManager();
+        if (!cm.hasAnchor(req.anchorId)) {
+            handle.send(new CommandResponsePacket(req.requestId, false, req.anchorId, "Anchor #" + req.anchorId + " not found"));
+            return;
+        }
+        cm.setAnchorPosition(req.anchorId, req.position);
+        Logger::info(
+            "Server",
+            "Client #" + handle.getId() + " -> ANCHOR_SET_POSITION_REQUEST anchor #" + req.anchorId + " -> (" + req.position.x + ", " + req.position.y + ", " + req.position.z + ")"
+        );
+        handle.send(new CommandResponsePacket(req.requestId, true, req.anchorId, "Moved anchor #" + req.anchorId));
+    }
+
+    private void handleAnchorSetRadius(ClientHandle handle, AnchorSetRadiusRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        if (!Server::isValidRadius(req.radius)) {
+            handle.send(new CommandResponsePacket(
+                req.requestId,
+                false,
+                req.anchorId,
+                "Invalid radius " + req.radius + " (expected " + Server::MIN_ANCHOR_RADIUS + ".." + Server::MAX_ANCHOR_RADIUS + ")"
+            ));
+            return;
+        }
+        ChunkManagement cm = this.world.getChunkManager();
+        if (!cm.hasAnchor(req.anchorId)) {
+            handle.send(new CommandResponsePacket(req.requestId, false, req.anchorId, "Anchor #" + req.anchorId + " not found"));
+            return;
+        }
+        cm.setAnchorRadius(req.anchorId, req.radius);
+        // Keep ClientHandle.viewRadius in sync if this anchor belongs to a connected player.
+        List<int64> ids = this.clients.keys();
+        int32 idx = 0;
+        while (idx < ids.size()) {
+            ClientHandle candidate = this.getClient(ids.get(idx));
+            if (candidate != null && candidate.anchorId == req.anchorId) {
+                candidate.viewRadius = req.radius;
+            }
+            idx = idx + 1;
+        }
+        Logger::info(
+            "Server",
+            "Client #" + handle.getId() + " -> ANCHOR_SET_RADIUS_REQUEST anchor #" + req.anchorId + " radius=" + req.radius
+        );
+        handle.send(new CommandResponsePacket(req.requestId, true, req.anchorId, "Updated anchor #" + req.anchorId + " radius to " + req.radius));
+    }
+
+    private void handleAnchorList(ClientHandle handle, AnchorListRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        AnchorListResponsePacket resp = new AnchorListResponsePacket(req.requestId);
+        resp.clientId = handle.getId();
+        List<ChunkAnchor> anchors = this.world.getChunkManager().allAnchors();
+        int32 idx = 0;
+        while (idx < anchors.size()) {
+            ChunkAnchor anchor = anchors.get(idx);
+            if (anchor != null) {
+                resp.addAnchor(anchor.id, anchor.position, anchor.radius);
+            }
+            idx = idx + 1;
+        }
+        Logger::debug("Server", "Client #" + handle.getId() + " -> ANCHOR_LIST_REQUEST (" + resp.anchors.size() + " anchors)");
+        handle.send(resp);
+    }
+
+    private void handleSetSpawn(ClientHandle handle, SetSpawnRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        this.world.setSpawnPosition(req.position);
+        Logger::info(
+            "Server",
+            "Client #" + handle.getId() + " -> SET_SPAWN_REQUEST (" + req.position.x + ", " + req.position.y + ", " + req.position.z + ")"
+        );
+        handle.send(new CommandResponsePacket(
+            req.requestId,
+            true,
+            this.world.getSpawnAnchorId(),
+            "Spawn set to (" + req.position.x + ", " + req.position.y + ", " + req.position.z + ")"
+        ));
+    }
+
+    private void handleTeleportPlayer(ClientHandle handle, TeleportPlayerRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        int64 targetUuid = (req.targetEntityUuid > 0L) ? req.targetEntityUuid : handle.playerEntityUuid;
+        ChunkManagement cm = this.world.getChunkManager();
+        Entity ent = cm.getEntityByUuid(targetUuid);
+        if (ent == null) {
+            handle.send(new CommandResponsePacket(req.requestId, false, targetUuid, "Player entity " + targetUuid + " not found"));
+            return;
+        }
+        ent.position = new Vector3(req.position.x, req.position.y, req.position.z);
+        if (req.hasOrientation) {
+            ent.yaw = req.yaw;
+            ent.pitch = req.pitch;
+        }
+        ent.dirty = true;
+        ent.updateServer(this.world);
+
+        ClientHandle targetClient = this.findClientByEntityUuid(targetUuid);
+        if (targetClient != null) {
+            if (targetClient.anchorId > 0L) {
+                cm.setAnchorPosition(targetClient.anchorId, ent.position);
+            }
+            PlayerTeleportPacket tp = new PlayerTeleportPacket(
+                targetUuid,
+                ent.position,
+                req.hasOrientation,
+                ent.yaw,
+                ent.pitch
+            );
+            tp.clientId = targetClient.getId();
+            targetClient.send(tp);
+        }
+
+        Logger::info(
+            "Server",
+            "Client #" + handle.getId() + " -> TELEPORT_PLAYER_REQUEST uuid=" + targetUuid + " -> (" + req.position.x + ", " + req.position.y + ", " + req.position.z + ")"
+        );
+        handle.send(new CommandResponsePacket(
+            req.requestId,
+            true,
+            targetUuid,
+            "Teleported player " + targetUuid + " to (" + req.position.x + ", " + req.position.y + ", " + req.position.z + ")"
+        ));
+    }
+
+    private void handleSetViewRadius(ClientHandle handle, SetViewRadiusRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        if (!Server::isValidRadius(req.radius)) {
+            handle.send(new CommandResponsePacket(
+                req.requestId,
+                false,
+                handle.anchorId,
+                "Invalid view radius " + req.radius + " (expected " + Server::MIN_ANCHOR_RADIUS + ".." + Server::MAX_ANCHOR_RADIUS + ")"
+            ));
+            return;
+        }
+        handle.viewRadius = req.radius;
+        if (handle.anchorId > 0L) {
+            this.world.getChunkManager().setAnchorRadius(handle.anchorId, req.radius);
+        }
+        Logger::info("Server", "Client #" + handle.getId() + " -> SET_VIEW_RADIUS_REQUEST radius=" + req.radius);
+        handle.send(new CommandResponsePacket(req.requestId, true, handle.anchorId, "View radius set to " + req.radius));
+    }
+
+    private void handleServerInfo(ClientHandle handle, ServerInfoRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        ChunkManagement cm = this.world.getChunkManager();
+        ServerInfoResponsePacket resp = new ServerInfoResponsePacket(req.requestId);
+        resp.clientId = handle.getId();
+        resp.spawnPosition = this.world.getSpawnPosition();
+        resp.spawnAnchorId = this.world.getSpawnAnchorId();
+        resp.clientCount = this.clients.size();
+        resp.loadedChunks = cm.loadedChunkCount();
+        resp.anchorCount = cm.anchorCount();
+        resp.entityCount = cm.entityCount();
+        resp.tickRateTps = Server::TICK_RATE_TPS;
+        handle.send(resp);
+    }
+
+    private void handleListPlayers(ClientHandle handle, ListPlayersRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        ChunkManagement cm = this.world.getChunkManager();
+        ListPlayersResponsePacket resp = new ListPlayersResponsePacket(req.requestId);
+        resp.clientId = handle.getId();
+        List<int64> ids = this.clients.keys();
+        int32 idx = 0;
+        while (idx < ids.size()) {
+            ClientHandle c = this.getClient(ids.get(idx));
+            if (c != null && c.isConnected() && c.playerEntityUuid > 0L) {
+                Entity ent = cm.getEntityByUuid(c.playerEntityUuid);
+                Vector3 pos = (ent != null) ? ent.position : new Vector3(0.0f, 0.0f, 0.0f);
+                resp.addPlayer(c.getId(), c.playerEntityUuid, pos, c.viewRadius);
+            }
+            idx = idx + 1;
+        }
+        handle.send(resp);
+    }
+
+    private void handleChatSend(ClientHandle handle, ChatMessagePacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        String trimmed = new String((req.message != null) ? req.message : "").trim();
+        if (trimmed.length() == 0) {
+            handle.send(new CommandResponsePacket(req.requestId, false, 0L, "Message cannot be empty"));
+            return;
+        }
+        string body = trimmed.data;
+        if (body.length > Server::MAX_CHAT_LENGTH) {
+            handle.send(new CommandResponsePacket(
+                req.requestId,
+                false,
+                0L,
+                "Message too long (max " + Server::MAX_CHAT_LENGTH + " chars)"
+            ));
+            return;
+        }
+        string senderName = "Player #" + handle.getId();
+        Logger::info("Server", "[Chat] " + senderName + ": " + body);
+        ChatBroadcastPacket bcast = new ChatBroadcastPacket(handle.getId(), senderName, body);
+        this.broadcastConnected(bcast);
+    }
+
+    public void broadcastConnected(Packet packet) {
+        List<int64> clientIds = this.clients.keys();
+        int32 idx = 0;
+        while (idx < clientIds.size()) {
+            ClientHandle target = this.getClient(clientIds.get(idx));
+            if (target != null && target.isConnected() && !target.isDisconnected()) {
+                target.send(packet);
+            }
+            idx = idx + 1;
+        }
+    }
+
+    private void handleBlockSet(ClientHandle handle, BlockSetRequestPacket req) {
+        if (req == null || !this.requireConnectedWorld(handle, (req != null) ? req.requestId : 0L)) {
+            return;
+        }
+        if ((int32)req.blockId > (int32)BLOCK_TYPE::GLASS) {
+            handle.send(new CommandResponsePacket(req.requestId, false, 0L, "Invalid block id: " + (int32)req.blockId));
+            return;
+        }
+        ChunkManagement cm = this.world.getChunkManager();
+        bool applied = cm.setBlockId(req.bx, req.by, req.bz, req.blockId, true);
+        if (!applied) {
+            handle.send(new CommandResponsePacket(req.requestId, false, 0L, "Block position out of bounds"));
+            return;
+        }
+
+        float32 wx = (float32)req.bx * BLOCK_DIMENSIONS.x;
+        float32 wz = (float32)req.bz * BLOCK_DIMENSIONS.z;
+        int32 cx = worldToChunkX(wx);
+        int32 cz = worldToChunkZ(wz);
+
+        BlockUpdatePacket update = new BlockUpdatePacket(handle.getId(), req.bx, req.by, req.bz, req.blockId);
+        int32 sentCount = this.broadcastToChunkSubscribers(cx, cz, update, handle.getId());
+        Logger::debug(
+            "Server",
+            "Client #" + handle.getId() + " -> BLOCK_SET_REQUEST (" + req.bx + ", " + req.by + ", " + req.bz + ") id=" + (int32)req.blockId + " -> " + sentCount + " subscriber(s)"
+        );
+    }
+
+    // Sends a packet to every connected client whose anchor radius covers chunk (cx, cz), excluding excludeClientId.
+    private int32 broadcastToChunkSubscribers(int32 cx, int32 cz, Packet packet, int64 excludeClientId) {
+        if (this.world == null || packet == null) {
+            return 0;
+        }
+        ChunkManagement cm = this.world.getChunkManager();
+        int32 sent = 0;
+        List<int64> clientIds = this.clients.keys();
+        int32 idx = 0;
+        while (idx < clientIds.size()) {
+            ClientHandle target = this.getClient(clientIds.get(idx));
+            if (target != null
+                && target.getId() != excludeClientId
+                && target.isConnected()
+                && !target.isDisconnected()
+                && target.anchorId > 0L) {
+                ChunkAnchor anchor = cm.getAnchor(target.anchorId);
+                if (anchor != null && cm.isChunkInRadius(cx, cz, anchor.position, anchor.radius)) {
+                    target.send(packet);
+                    sent = sent + 1;
+                }
+            }
+            idx = idx + 1;
+        }
+        return sent;
+    }
+
+    private void tick() {
+        if (this.world == null) {
+            return;
+        }
+        this.world.updateHeadless();
+        this.syncEntitiesToClients();
+        ChunkManagement cm = this.world.getChunkManager();
+        cm.clearEntityDirtyFlags();
+        this.serverChunkCount.store(cm.loadedChunkCount());
+        this.serverAnchorCount.store(cm.anchorCount());
+        this.serverEntityCount.store(cm.entityCount());
+    }
+
+    // 20 TPS interest-based entity sync: sends newly entering + dirty entities in each client's anchor radius,
+    // and sends ENTITY_DESPAWN for any entity that left interest range.
+    private void syncEntitiesToClients() {
+        List<int64> clientIds = this.clients.keys();
+        int32 cIdx = 0;
+        while (cIdx < clientIds.size()) {
+            ClientHandle handle = this.getClient(clientIds.get(cIdx));
+            if (handle != null && handle.isConnected() && handle.playerEntityUuid > 0L) {
+                Entity selfEnt = this.world.getChunkManager().getEntityByUuid(handle.playerEntityUuid);
+                if (selfEnt != null) {
+                    List<Entity> visible = this.world.getChunkManager().collectEntitiesInRadius(
+                        selfEnt.position,
+                        handle.viewRadius,
+                        handle.playerEntityUuid
+                    );
+
+                    HashMap<int64, bool> stillVisible = new HashMap<int64, bool>();
+                    EntitySyncBatchPacket batch = new EntitySyncBatchPacket();
+
+                    int32 vIdx = 0;
+                    while (vIdx < visible.size()) {
+                        Entity ent = visible.get(vIdx);
+                        stillVisible.put(ent.uuid, true);
+                        bool alreadyKnown = handle.knownEntityIds.contains_key(ent.uuid);
+                        if (!alreadyKnown || ent.dirty) {
+                            batch.addEntry(ent);
+                            handle.knownEntityIds.put(ent.uuid, true);
+                        }
+                        vIdx = vIdx + 1;
+                    }
+
+                    // Send ENTITY_DESPAWN for entities that left this client's anchor radius.
+                    List<int64> knownIds = handle.knownEntityIds.keys();
+                    int32 kIdx = 0;
+                    while (kIdx < knownIds.size()) {
+                        int64 kUuid = knownIds.get(kIdx);
+                        if (!stillVisible.contains_key(kUuid)) {
+                            handle.knownEntityIds.remove(kUuid);
+                            handle.send(new EntityDespawnPacket(kUuid));
+                        }
+                        kIdx = kIdx + 1;
+                    }
+
+                    if (batch.entries.size() > 0) {
+                        handle.send(batch);
+                    }
+                }
+            }
+            cIdx = cIdx + 1;
+        }
+    }
+
+    private ClientHandle getClient(int64 clientId) {
+        if (!this.clients.contains_key(clientId)) {
+            return null;
+        }
+        return this.clients.get(clientId);
+    }
+
+    public bool sendTo(int64 clientId, Packet packet) {
+        ClientHandle handle = this.getClient(clientId);
+        if (handle == null || handle.isDisconnected()) {
+            return false;
+        }
+        return handle.send(packet);
+    }
+
+    public void broadcast(Packet packet) {
+        List<int64> clientIds = this.clients.keys();
+        int32 idx = 0;
+        while (idx < clientIds.size()) {
+            this.sendTo(clientIds.get(idx), packet);
+            idx = idx + 1;
+        }
+    }
+
+    public void disconnectClient(int64 clientId) {
+        ClientHandle handle = this.getClient(clientId);
+        if (handle != null) {
+            handle.disconnect();
+            handle.joinReader();
+            this.despawnClientPlayer(handle);
+            this.clients.remove(clientId);
+        }
+        this.clientCount.store(this.clients.size());
+    }
+
+    private void cleanup() {
+        List<int64> clientIds = this.clients.keys();
+        int32 idx = 0;
+        while (idx < clientIds.size()) {
+            ClientHandle handle = this.getClient(clientIds.get(idx));
+            if (handle != null) {
+                if (handle.isConnected()) {
+                    handle.send(new DisconnectPacket(handle.getId()));
+                }
+                handle.disconnect();
+            }
+            idx = idx + 1;
+        }
+        idx = 0;
+        while (idx < clientIds.size()) {
+            ClientHandle handle = this.getClient(clientIds.get(idx));
+            if (handle != null) {
+                handle.joinReader();
+            }
+            idx = idx + 1;
+        }
+        this.clients.clear();
+        this.clientCount.store(0);
+        this.serverChunkCount.store(0);
+        this.serverAnchorCount.store(0);
+        this.serverEntityCount.store(0);
+
+        if (this.world != null) {
+            this.world.shutdown();
+            this.world = null;
+        }
+
+        if (this.listener != null) {
+            this.listener.close();
+            this.listener = null;
+        }
+
+        if (this.acceptThread != null) {
+            try {
+                this.acceptThread.join();
+            } catch (Exception ex) {
+            }
+            this.acceptThread = null;
+        }
+    }
+}

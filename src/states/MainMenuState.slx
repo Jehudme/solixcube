@@ -1,0 +1,61 @@
+package solixcube;
+
+import raylib.*;
+
+public class MainMenuState implements State {
+    public string stateName() {
+        return "MainMenuState";
+    }
+
+    public void onPush(Application app) {}
+    public void onPop(Application app) {}
+    public void onEnter(Application app) {}
+    public void onExit(Application app) {}
+
+    public bool blocksUpdate() {
+        return true;
+    }
+
+    public bool isTransparent() {
+        return false;
+    }
+
+    public void update(Application app) {}
+
+    public void render(Application app) {
+        float32 width = (float32)GetScreenWidth();
+        float32 height = (float32)GetScreenHeight();
+
+        ClearBackground(new Color((uint8)34, (uint8)41, (uint8)53, (uint8)255));
+
+        string titleText = "SOLIXCUBE";
+        int32 titleFontSize = 56;
+        int32 titleW = MeasureText(titleText, titleFontSize);
+        DrawText(titleText, ((int32)width - titleW) / 2, ((int32)height / 2) - 180, titleFontSize, Color::RAYWHITE);
+
+        Rectangle panel = MenuUi::centeredRect(width, height, 360.0f, 220.0f);
+        GuiPanel(panel, "Main Menu");
+
+        float32 btnX = panel.x + 30.0f;
+        float32 btnW = panel.width - 60.0f;
+        float32 btnH = 42.0f;
+        float32 btnY = panel.y + 42.0f;
+
+        if (GuiButton(new Rectangle(btnX, btnY, btnW, btnH), "Host World") != 0) {
+            Logger::info("UI", "MainMenu: clicked Host World");
+            app.pushState(new HostPromptState());
+        }
+        btnY = btnY + 54.0f;
+
+        if (GuiButton(new Rectangle(btnX, btnY, btnW, btnH), "Join Server") != 0) {
+            Logger::info("UI", "MainMenu: clicked Join Server");
+            app.pushState(new JoinPromptState());
+        }
+        btnY = btnY + 54.0f;
+
+        if (GuiButton(new Rectangle(btnX, btnY, btnW, btnH), "Quit") != 0) {
+            Logger::info("UI", "MainMenu: clicked Quit");
+            app.quit();
+        }
+    }
+}

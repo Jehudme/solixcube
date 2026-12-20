@@ -1,0 +1,9 @@
+package solixcube;
+
+public class Main {
+    public static int32 main() {
+        Application app = new Application();
+        app.run();
+        return 0;
+    }
+}

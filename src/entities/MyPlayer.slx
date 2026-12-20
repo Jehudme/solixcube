@@ -1,0 +1,419 @@
+package solixcube;
+
+import raylib.*;
+import solix.math.Math;
+import solix.time.Instant;
+
+public class MyPlayer extends Player {
+    public static float32 EYE_HEIGHT = 1.62f;
+    public static float32 PLAYER_HEIGHT = 1.80f;
+    public static float32 PLAYER_HALF_WIDTH = 0.30f;
+
+    public static float32 GRAVITY = -26.0f;
+    public static float32 MAX_FALL_SPEED = -45.0f;
+    public static float32 JUMP_VELOCITY = 9.2f;
+    public static float32 WALK_SPEED = 6.5f;
+    public static float32 SPRINT_SPEED = 10.5f;
+    public static float32 FLY_SPEED = 18.0f;
+    public static float32 FLY_SPRINT_SPEED = 34.0f;
+    public static float32 MOUSE_SENSITIVITY = 0.0028f;
+
+    private World world;
+    private Client client;
+    private int64 anchorId;
+    public bool showDebug;
+    public bool inputLocked;
+    public int32 skipMouseFrames;
+    public bool flyMode;
+    public bool onGround;
+    public float32 velY;
+    public uint8 selectedBlockId;
+    public BlockHit currentTarget;
+    private Instant lastSyncQueued;
+    private bool pendingSyncDirty;
+
+    public MyPlayer(int64 uuid, int64 ownerClientId, Vector3 spawnPosition, World world, Client client) : super(uuid, ownerClientId, spawnPosition, false) {
+        this.world = world;
+        this.client = client;
+        this.anchorId = 0L;
+        this.showDebug = false;
+        this.inputLocked = false;
+        this.skipMouseFrames = 2;
+        this.flyMode = false;
+        this.onGround = false;
+        this.velY = 0.0f;
+        this.selectedBlockId = (uint8)BLOCK_TYPE::DIRT;
+        this.currentTarget = null;
+        this.lastSyncQueued = Instant::now();
+        this.pendingSyncDirty = false;
+        this.syncCameraFromState();
+    }
+
+    public void attachWorld(World world) {
+        this.world = world;
+        if (this.world != null) {
+            this.world.getChunkManager().registerEntity(this);
+            this.anchorId = this.world.getChunkManager().createAnchor(
+                this.position,
+                World::SPAWN_ANCHOR_RADIUS,
+                null
+            );
+        }
+    }
+
+    public void detachWorld() {
+        if (this.world != null) {
+            if (this.anchorId > 0L) {
+                this.world.getChunkManager().removeAnchor(this.anchorId);
+                this.anchorId = 0L;
+            }
+            this.world.getChunkManager().unregisterEntity(this.uuid);
+            this.world = null;
+        }
+    }
+
+    public void setFlyMode(bool enabled) {
+        this.flyMode = enabled;
+        this.velY = 0.0f;
+        if (enabled) {
+            this.onGround = false;
+        }
+    }
+
+    public void teleportTo(Vector3 targetPos, bool hasOrientation, float32 yaw, float32 pitch) {
+        if (targetPos == null) {
+            return;
+        }
+        this.position = new Vector3(targetPos.x, targetPos.y, targetPos.z);
+        this.velY = 0.0f;
+        this.onGround = false;
+        if (hasOrientation) {
+            this.yaw = yaw;
+            this.pitch = pitch;
+        }
+        this.syncCameraFromState();
+        if (this.world != null) {
+            this.world.getChunkManager().syncEntityChunk(this);
+            if (this.anchorId > 0L) {
+                this.world.getChunkManager().setAnchorPosition(this.anchorId, this.position);
+            }
+        }
+        this.dirty = true;
+        this.pendingSyncDirty = false;
+    }
+
+    private bool isSolidVoxel(ChunkManagement cm, int32 bx, int32 by, int32 bz) {
+        uint8 id = cm.getLoadedBlockId(bx, by, bz);
+        if (id == (uint8)0) {
+            return false;
+        }
+        BlockModel model = BlockModelRegistry::getModelById((int32)id);
+        return model != null && model.isSolid;
+    }
+
+    private bool isPlayerBoxColliding(ChunkManagement cm, float32 eyeX, float32 eyeY, float32 eyeZ) {
+        float32 hw = MyPlayer::PLAYER_HALF_WIDTH;
+        float32 eps = 0.002f;
+        float32 minX = eyeX - hw + eps;
+        float32 maxX = eyeX + hw - eps;
+        float32 minY = eyeY - MyPlayer::EYE_HEIGHT + eps;
+        float32 maxY = (eyeY - MyPlayer::EYE_HEIGHT + MyPlayer::PLAYER_HEIGHT) - eps;
+        float32 minZ = eyeZ - hw + eps;
+        float32 maxZ = eyeZ + hw - eps;
+
+        int32 bx0 = floorToInt(minX / BLOCK_DIMENSIONS.x);
+        int32 bx1 = floorToInt(maxX / BLOCK_DIMENSIONS.x);
+        int32 by0 = floorToInt(minY / BLOCK_DIMENSIONS.y);
+        int32 by1 = floorToInt(maxY / BLOCK_DIMENSIONS.y);
+        int32 bz0 = floorToInt(minZ / BLOCK_DIMENSIONS.z);
+        int32 bz1 = floorToInt(maxZ / BLOCK_DIMENSIONS.z);
+
+        int32 bz = bz0;
+        while (bz <= bz1) {
+            int32 by = by0;
+            while (by <= by1) {
+                int32 bx = bx0;
+                while (bx <= bx1) {
+                    if (this.isSolidVoxel(cm, bx, by, bz)) {
+                        return true;
+                    }
+                    bx = bx + 1;
+                }
+                by = by + 1;
+            }
+            bz = bz + 1;
+        }
+        return false;
+    }
+
+    private bool overlapsBlock(int32 bx, int32 by, int32 bz) {
+        float32 hw = MyPlayer::PLAYER_HALF_WIDTH;
+        float32 pMinX = this.position.x - hw;
+        float32 pMaxX = this.position.x + hw;
+        float32 pMinY = this.position.y - MyPlayer::EYE_HEIGHT;
+        float32 pMaxY = pMinY + MyPlayer::PLAYER_HEIGHT;
+        float32 pMinZ = this.position.z - hw;
+        float32 pMaxZ = this.position.z + hw;
+
+        float32 bMinX = (float32)bx * BLOCK_DIMENSIONS.x;
+        float32 bMaxX = bMinX + BLOCK_DIMENSIONS.x;
+        float32 bMinY = (float32)by * BLOCK_DIMENSIONS.y;
+        float32 bMaxY = bMinY + BLOCK_DIMENSIONS.y;
+        float32 bMinZ = (float32)bz * BLOCK_DIMENSIONS.z;
+        float32 bMaxZ = bMinZ + BLOCK_DIMENSIONS.z;
+
+        return (pMinX < bMaxX && pMaxX > bMinX)
+            && (pMinY < bMaxY && pMaxY > bMinY)
+            && (pMinZ < bMaxZ && pMaxZ > bMinZ);
+    }
+
+    private bool isCurrentChunkReady(ChunkManagement cm) {
+        int32 cx = worldToChunkX(this.position.x);
+        int32 cz = worldToChunkZ(this.position.z);
+        Chunk chunk = cm.getChunk(cx, cz);
+        return chunk != null && chunk.blockTypes != null;
+    }
+
+    private void moveAxisWithCollision(ChunkManagement cm, float32 dx, float32 dy, float32 dz) {
+        float32 headOffset = MyPlayer::PLAYER_HEIGHT - MyPlayer::EYE_HEIGHT;
+
+        // X axis: only advance if the destination AABB is clear (never blindly snap sideways).
+        if (dx != 0.0f) {
+            float32 nextX = this.position.x + dx;
+            if (!this.isPlayerBoxColliding(cm, nextX, this.position.y, this.position.z)) {
+                this.position.x = nextX;
+            }
+        }
+
+        // Z axis: only advance if the destination AABB is clear.
+        if (dz != 0.0f) {
+            float32 nextZ = this.position.z + dz;
+            if (!this.isPlayerBoxColliding(cm, this.position.x, this.position.y, nextZ)) {
+                this.position.z = nextZ;
+            }
+        }
+
+        // Y axis
+        this.onGround = false;
+        if (dy != 0.0f) {
+            float32 nextY = this.position.y + dy;
+            if (!this.isPlayerBoxColliding(cm, this.position.x, nextY, this.position.z)) {
+                this.position.y = nextY;
+            } else {
+                if (dy < 0.0f) {
+                    float32 curFeet = this.position.y - MyPlayer::EYE_HEIGHT;
+                    int32 floorBy = floorToInt((nextY - MyPlayer::EYE_HEIGHT) / BLOCK_DIMENSIONS.y);
+                    float32 floorTop = (float32)(floorBy + 1) * BLOCK_DIMENSIONS.y;
+                    // Only land on top of floorBy when actually approaching from above.
+                    if (curFeet >= floorTop - 0.15f) {
+                        this.position.y = floorTop + MyPlayer::EYE_HEIGHT;
+                        this.onGround = true;
+                    }
+                    this.velY = 0.0f;
+                } else {
+                    float32 curHead = this.position.y + headOffset;
+                    int32 ceilBy = floorToInt((nextY + headOffset) / BLOCK_DIMENSIONS.y);
+                    float32 ceilBottom = (float32)ceilBy * BLOCK_DIMENSIONS.y;
+                    if (curHead <= ceilBottom + 0.15f) {
+                        this.position.y = ceilBottom - headOffset - 0.002f;
+                    }
+                    this.velY = 0.0f;
+                }
+            }
+        }
+    }
+
+    public override void update(Application app) {
+        if (this.inputLocked) {
+            return;
+        }
+        if (IsKeyPressed(KeyboardKey::KEY_F3)) {
+            this.showDebug = !this.showDebug;
+            Logger::debug("UI", "MyPlayer: F3 debug overlay=" + this.showDebug);
+        }
+
+        float32 dt = GetFrameTime();
+        if (dt <= 0.0f) {
+            dt = 0.016f;
+        }
+        if (dt > 0.05f) {
+            dt = 0.05f;
+        }
+
+        float32 prevX = this.position.x;
+        float32 prevY = this.position.y;
+        float32 prevZ = this.position.z;
+        float32 prevYaw = this.yaw;
+        float32 prevPitch = this.pitch;
+
+        // First-person mouse look (cursor is locked by GameState during active gameplay).
+        // Skip initial frames right after cursor lock to ignore X11/Wayland warp spikes.
+        Vector2 mouseDelta = GetMouseDelta();
+        if (this.skipMouseFrames > 0) {
+            this.skipMouseFrames = this.skipMouseFrames - 1;
+        } else if (absFloat(mouseDelta.x) < 250.0f && absFloat(mouseDelta.y) < 250.0f) {
+            this.yaw = this.yaw - (mouseDelta.x * MyPlayer::MOUSE_SENSITIVITY);
+            this.pitch = this.pitch - (mouseDelta.y * MyPlayer::MOUSE_SENSITIVITY);
+        }
+
+        // Keep arrow keys as an optional camera look backup.
+        float32 turnSpeed = 1.8f * dt;
+        if (IsKeyDown(KeyboardKey::KEY_LEFT))  { this.yaw = this.yaw + turnSpeed; }
+        if (IsKeyDown(KeyboardKey::KEY_RIGHT)) { this.yaw = this.yaw - turnSpeed; }
+        if (IsKeyDown(KeyboardKey::KEY_UP))    { this.pitch = this.pitch + turnSpeed; }
+        if (IsKeyDown(KeyboardKey::KEY_DOWN))  { this.pitch = this.pitch - turnSpeed; }
+
+        if (this.pitch > 1.52f)  { this.pitch = 1.52f; }
+        if (this.pitch < -1.52f) { this.pitch = -1.52f; }
+
+        // Flat horizontal basis vectors so movement stays level regardless of pitch.
+        float32 sinYaw = (float32)Math::sin((float64)this.yaw);
+        float32 cosYaw = (float32)Math::cos((float64)this.yaw);
+        float32 moveX = 0.0f;
+        float32 moveZ = 0.0f;
+
+        if (IsKeyDown(KeyboardKey::KEY_W)) {
+            moveX = moveX + sinYaw;
+            moveZ = moveZ + cosYaw;
+        }
+        if (IsKeyDown(KeyboardKey::KEY_S)) {
+            moveX = moveX - sinYaw;
+            moveZ = moveZ - cosYaw;
+        }
+        if (IsKeyDown(KeyboardKey::KEY_D)) {
+            moveX = moveX - cosYaw;
+            moveZ = moveZ + sinYaw;
+        }
+        if (IsKeyDown(KeyboardKey::KEY_A)) {
+            moveX = moveX + cosYaw;
+            moveZ = moveZ - sinYaw;
+        }
+
+        float32 horizLen = (float32)Math::sqrt((float64)((moveX * moveX) + (moveZ * moveZ)));
+        if (horizLen > 0.0001f) {
+            moveX = moveX / horizLen;
+            moveZ = moveZ / horizLen;
+        }
+
+        bool sprinting = IsKeyDown(KeyboardKey::KEY_LEFT_CONTROL);
+        float32 speed = this.flyMode
+            ? (sprinting ? MyPlayer::FLY_SPRINT_SPEED : MyPlayer::FLY_SPEED)
+            : (sprinting ? MyPlayer::SPRINT_SPEED : MyPlayer::WALK_SPEED);
+
+        float32 dx = moveX * speed * dt;
+        float32 dz = moveZ * speed * dt;
+        float32 dy = 0.0f;
+
+        if (this.flyMode) {
+            float32 vInput = 0.0f;
+            if (IsKeyDown(KeyboardKey::KEY_SPACE))      { vInput = vInput + 1.0f; }
+            if (IsKeyDown(KeyboardKey::KEY_LEFT_SHIFT)) { vInput = vInput - 1.0f; }
+            dy = vInput * speed * dt;
+            this.velY = 0.0f;
+            this.onGround = false;
+            this.position.x = this.position.x + dx;
+            this.position.y = this.position.y + dy;
+            this.position.z = this.position.z + dz;
+        } else if (this.world != null) {
+            ChunkManagement cm = this.world.getChunkManager();
+            // Hold vertical physics until the chunk under the player has loaded its terrain.
+            if (this.isCurrentChunkReady(cm)) {
+                if (this.onGround && IsKeyDown(KeyboardKey::KEY_SPACE)) {
+                    this.velY = MyPlayer::JUMP_VELOCITY;
+                    this.onGround = false;
+                }
+                this.velY = this.velY + (MyPlayer::GRAVITY * dt);
+                if (this.velY < MyPlayer::MAX_FALL_SPEED) {
+                    this.velY = MyPlayer::MAX_FALL_SPEED;
+                }
+                dy = this.velY * dt;
+            } else {
+                this.velY = 0.0f;
+                dx = 0.0f;
+                dz = 0.0f;
+            }
+            this.moveAxisWithCollision(cm, dx, dy, dz);
+        }
+
+        this.syncCameraFromState();
+
+        bool moved = (this.position.x != prevX)
+            || (this.position.y != prevY)
+            || (this.position.z != prevZ)
+            || (this.yaw != prevYaw)
+            || (this.pitch != prevPitch);
+
+        if (this.world != null) {
+            int32 oldCx = this.chunkX;
+            int32 oldCz = this.chunkZ;
+            this.world.getChunkManager().syncEntityChunk(this);
+            if (this.anchorId > 0L && (this.chunkX != oldCx || this.chunkZ != oldCz)) {
+                this.world.getChunkManager().setAnchorPosition(this.anchorId, this.position);
+            }
+        }
+
+        if (moved) {
+            this.dirty = true;
+            this.pendingSyncDirty = true;
+        }
+        if (this.pendingSyncDirty && this.client != null && this.client.isConnected()) {
+            if (this.lastSyncQueued.elapsed_millis() >= Client::SYNC_INTERVAL_MS) {
+                this.pendingSyncDirty = false;
+                this.lastSyncQueued = Instant::now();
+                this.client.queuePlayerSync(new PlayerSyncPacket(this.uuid, this.serialize()));
+            }
+        }
+
+        this.updateBlockInteraction();
+    }
+
+    private void updateBlockInteraction() {
+        if (this.world == null) {
+            this.currentTarget = null;
+            return;
+        }
+        if (IsKeyPressed(KeyboardKey::KEY_ONE))   { this.selectedBlockId = (uint8)BLOCK_TYPE::DIRT; }
+        if (IsKeyPressed(KeyboardKey::KEY_TWO))   { this.selectedBlockId = (uint8)BLOCK_TYPE::GRASS; }
+        if (IsKeyPressed(KeyboardKey::KEY_THREE)) { this.selectedBlockId = (uint8)BLOCK_TYPE::STONE; }
+        if (IsKeyPressed(KeyboardKey::KEY_FOUR))  { this.selectedBlockId = (uint8)BLOCK_TYPE::SAND; }
+        if (IsKeyPressed(KeyboardKey::KEY_FIVE))  { this.selectedBlockId = (uint8)BLOCK_TYPE::WOOD; }
+        if (IsKeyPressed(KeyboardKey::KEY_SIX))   { this.selectedBlockId = (uint8)BLOCK_TYPE::LOG; }
+        if (IsKeyPressed(KeyboardKey::KEY_SEVEN)) { this.selectedBlockId = (uint8)BLOCK_TYPE::BRICK; }
+        if (IsKeyPressed(KeyboardKey::KEY_EIGHT)) { this.selectedBlockId = (uint8)BLOCK_TYPE::GLASS; }
+        if (IsKeyPressed(KeyboardKey::KEY_NINE))  { this.selectedBlockId = (uint8)BLOCK_TYPE::ICE; }
+
+        ChunkManagement cm = this.world.getChunkManager();
+        this.currentTarget = cm.findBlock(this.position, this.lookDirection());
+
+        // Left-click: break targeted block locally and notify server.
+        if (IsMouseButtonPressed(MouseButton::MOUSE_BUTTON_LEFT) && this.currentTarget != null) {
+            this.applyLocalAndSendBlock(this.currentTarget.bx, this.currentTarget.by, this.currentTarget.bz, (uint8)0);
+        }
+
+        // Right-click (or E): place selected block on the adjacent face (skip if overlapping player collider).
+        if ((IsMouseButtonPressed(MouseButton::MOUSE_BUTTON_RIGHT) || IsKeyPressed(KeyboardKey::KEY_E)) && this.currentTarget != null) {
+            int32 nbx = this.currentTarget.neighborBx;
+            int32 nby = this.currentTarget.neighborBy;
+            int32 nbz = this.currentTarget.neighborBz;
+            if (this.flyMode || !this.overlapsBlock(nbx, nby, nbz)) {
+                this.applyLocalAndSendBlock(nbx, nby, nbz, this.selectedBlockId);
+            }
+        }
+    }
+
+    private void applyLocalAndSendBlock(int32 bx, int32 by, int32 bz, uint8 blockId) {
+        if (this.world == null) {
+            return;
+        }
+        if (!this.world.getChunkManager().setBlockId(bx, by, bz, blockId, false)) {
+            return;
+        }
+        if (this.client != null && this.client.isConnected()) {
+            this.client.send(new BlockSetRequestPacket(0L, bx, by, bz, blockId));
+        }
+    }
+
+    // Do not draw our own cube inside the first-person camera lens.
+    public override void render(Application app) {
+    }
+}

@@ -1,0 +1,53 @@
+package solixcube;
+
+import raylib.*;
+
+public class PauseState implements State {
+    public string stateName() {
+        return "PauseState";
+    }
+
+    public void onPush(Application app) {}
+    public void onPop(Application app) {}
+    public void onEnter(Application app) {}
+    public void onExit(Application app) {}
+
+    public bool isTransparent() {
+        return true;
+    }
+
+    public bool blocksUpdate() {
+        return true;
+    }
+
+    public void update(Application app) {
+        if (IsKeyPressed(KeyboardKey::KEY_ESCAPE)) {
+            Logger::info("UI", "PauseMenu: resume via ESC");
+            app.popState();
+        }
+    }
+
+    public void render(Application app) {
+        float32 width = (float32)GetScreenWidth();
+        float32 height = (float32)GetScreenHeight();
+        MenuUi::drawDimBackdrop(width, height);
+
+        Rectangle panel = MenuUi::centeredRect(width, height, 340.0f, 180.0f);
+        GuiPanel(panel, "Paused");
+
+        float32 x = panel.x + 28.0f;
+        float32 w = panel.width - 56.0f;
+        float32 y = panel.y + 44.0f;
+
+        if (GuiButton(new Rectangle(x, y, w, 40.0f), "Resume") != 0) {
+            Logger::info("UI", "PauseMenu: clicked Resume");
+            app.popState();
+        }
+        y = y + 54.0f;
+
+        if (GuiButton(new Rectangle(x, y, w, 40.0f), "Main Menu") != 0) {
+            Logger::info("UI", "PauseMenu: clicked Main Menu");
+            app.replaceAll(new MainMenuState());
+        }
+    }
+}

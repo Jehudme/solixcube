@@ -1,0 +1,120 @@
+package solixcube;
+
+import raylib.*;
+
+public enum EntityType {
+    PLAYER = 1
+}
+
+public class EntityBytes {
+    public static float64 FIXED_SCALE = 1000.0;
+
+    public static int32 entityTypeToInt(EntityType entityType) {
+        switch (entityType) {
+            case EntityType::PLAYER: return 1;
+            default: return 0;
+        }
+    }
+
+    public static EntityType entityTypeFromInt(int32 rawType) {
+        switch (rawType) {
+            case 1: return EntityType::PLAYER;
+            default: return EntityType::PLAYER;
+        }
+    }
+
+    public static void writeFixed32(int8[] buf, int32 offset, float32 value) {
+        int64 scaled = (int64)((float64)value * EntityBytes::FIXED_SCALE);
+        PacketWire::writeInt64BE(buf, offset, scaled);
+    }
+
+    public static float32 readFixed32(int8[] buf, int32 offset) {
+        int64 scaled = PacketWire::readInt64BE(buf, offset);
+        return (float32)((float64)scaled / EntityBytes::FIXED_SCALE);
+    }
+
+    public static void writeVec3(int8[] buf, int32 offset, Vector3 vec) {
+        EntityBytes::writeFixed32(buf, offset, vec.x);
+        EntityBytes::writeFixed32(buf, offset + 8, vec.y);
+        EntityBytes::writeFixed32(buf, offset + 16, vec.z);
+    }
+
+    public static Vector3 readVec3(int8[] buf, int32 offset) {
+        float32 x = EntityBytes::readFixed32(buf, offset);
+        float32 y = EntityBytes::readFixed32(buf, offset + 8);
+        float32 z = EntityBytes::readFixed32(buf, offset + 16);
+        return new Vector3(x, y, z);
+    }
+}
+
+// Base entity managed spatially by the Chunk it resides in and indexed globally by uuid.
+// Implements Node for client-side update/render; updateServer() stays completely Raylib-free.
+public abstract class Entity implements Node {
+    public int64 uuid;
+    public int64 ownerClientId;
+    public Vector3 position;
+    public float32 yaw;
+    public float32 pitch;
+
+    public int32 chunkX;
+    public int32 chunkZ;
+    public bool hasChunk;
+    public bool dirty;
+
+    public Entity(int64 uuid, int64 ownerClientId, Vector3 position) {
+        this.uuid = uuid;
+        this.ownerClientId = ownerClientId;
+        this.position = (position != null) ? position : new Vector3(0.0f, 0.0f, 0.0f);
+        this.yaw = 0.0f;
+        this.pitch = 0.0f;
+        this.chunkX = 0;
+        this.chunkZ = 0;
+        this.hasChunk = false;
+        this.dirty = true;
+    }
+
+    public abstract EntityType getEntityType();
+
+    // Fixed-point transform payload (40 bytes): pos(24) + yaw(8) + pitch(8).
+    public virtual int8[] serialize() {
+        int8[] data = new int8[40];
+        EntityBytes::writeVec3(data, 0, this.position);
+        EntityBytes::writeFixed32(data, 24, this.yaw);
+        EntityBytes::writeFixed32(data, 32, this.pitch);
+        return data;
+    }
+
+    public virtual void deserialize(int8[] data) {
+        if (data == null || data.length < 40) {
+            return;
+        }
+        this.position = EntityBytes::readVec3(data, 0);
+        this.yaw = EntityBytes::readFixed32(data, 24);
+        this.pitch = EntityBytes::readFixed32(data, 32);
+    }
+
+    public virtual void applySyncSnapshot(int8[] data) {
+        this.deserialize(data);
+    }
+
+    public virtual void updateServer(World world) {
+        if (world != null) {
+            world.getChunkManager().syncEntityChunk(this);
+        }
+    }
+
+    public virtual void update(Application app) {
+    }
+
+    public virtual void render(Application app) {
+    }
+
+    public static Entity createByType(EntityType entityType, int64 uuid, int64 ownerClientId, bool headless) {
+        switch (entityType) {
+            case EntityType::PLAYER:
+                return new Player(uuid, ownerClientId, new Vector3(0.0f, 0.0f, 0.0f), headless);
+            default:
+                return new Player(uuid, ownerClientId, new Vector3(0.0f, 0.0f, 0.0f), headless);
+        }
+    }
+}
