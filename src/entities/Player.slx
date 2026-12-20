@@ -4,9 +4,21 @@ import raylib.*;
 import solix.math.Math;
 
 public class Player extends Entity {
+    public static float32 RAD_TO_DEG = 57.2957795f;
+    public static float32 EYE_HEIGHT = 1.62f;
+    public static float32 CROUCH_EYE_HEIGHT = 1.28f;
+
     public Camera3D camera;
     public bool headless;
     public string username;
+
+    // Movement & animation state (synced via bitflags in Player::serialize).
+    public bool isCrouching;
+    public bool isSprinting;
+    public float32 animPhase;
+    public float32 animBlend;
+    public float32 crouchBlend;
+    public float32 sprintBlend;
 
     // Interpolation targets for smooth remote player rendering between 20 TPS updates.
     public Vector3 targetPosition;
@@ -19,6 +31,12 @@ public class Player extends Entity {
         this.username = "Player";
         this.yaw = 0.7f;
         this.pitch = -0.3f;
+        this.isCrouching = false;
+        this.isSprinting = false;
+        this.animPhase = 0.0f;
+        this.animBlend = 0.0f;
+        this.crouchBlend = 0.0f;
+        this.sprintBlend = 0.0f;
         this.targetPosition = new Vector3(this.position.x, this.position.y, this.position.z);
         this.targetYaw = this.yaw;
         this.targetPitch = this.pitch;
@@ -46,6 +64,31 @@ public class Player extends Entity {
         return EntityType::PLAYER;
     }
 
+    // 41 bytes: base Entity transform (40B) + flags (1B: bit0=crouching, bit1=sprinting).
+    public override int8[] serialize() {
+        int8[] baseData = super.serialize();
+        int8[] out = new int8[41];
+        int32 idx = 0;
+        while (idx < 40) {
+            out[idx] = baseData[idx];
+            idx = idx + 1;
+        }
+        int32 flags = 0;
+        if (this.isCrouching) { flags = flags | 1; }
+        if (this.isSprinting) { flags = flags | 2; }
+        out[40] = (int8)flags;
+        return out;
+    }
+
+    public override void deserialize(int8[] data) {
+        super.deserialize(data);
+        if (data != null && data.length >= 41) {
+            int32 flags = ((int32)data[40]) & 255;
+            this.isCrouching = (flags & 1) != 0;
+            this.isSprinting = (flags & 2) != 0;
+        }
+    }
+
     public Vector3 lookDirection() {
         float32 cosPitch = (float32)Math::cos((float64)this.pitch);
         return new Vector3(
@@ -55,16 +98,27 @@ public class Player extends Entity {
         );
     }
 
+    public float32 currentEyeHeight() {
+        return Player::EYE_HEIGHT + ((Player::CROUCH_EYE_HEIGHT - Player::EYE_HEIGHT) * this.crouchBlend);
+    }
+
     public void syncCameraFromState() {
         if (this.camera == null) {
             return;
         }
         Vector3 dir = this.lookDirection();
-        this.camera.position = new Vector3(this.position.x, this.position.y, this.position.z);
+        // Place camera slightly in front of the head so the player's own model never clips the lens.
+        float32 forwardOffset = 0.24f;
+        float32 sinYaw = (float32)Math::sin((float64)this.yaw);
+        float32 cosYaw = (float32)Math::cos((float64)this.yaw);
+        float32 camX = this.position.x + (sinYaw * forwardOffset);
+        float32 camY = this.position.y;
+        float32 camZ = this.position.z + (cosYaw * forwardOffset);
+        this.camera.position = new Vector3(camX, camY, camZ);
         this.camera.target = new Vector3(
-            this.position.x + dir.x,
-            this.position.y + dir.y,
-            this.position.z + dir.z
+            camX + dir.x,
+            camY + dir.y,
+            camZ + dir.z
         );
     }
 
@@ -76,6 +130,11 @@ public class Player extends Entity {
         Vector3 nextPos = EntityBytes::readVec3(data, 0);
         float32 nextYaw = EntityBytes::readFixed32(data, 24);
         float32 nextPitch = EntityBytes::readFixed32(data, 32);
+        if (data.length >= 41) {
+            int32 flags = ((int32)data[40]) & 255;
+            this.isCrouching = (flags & 1) != 0;
+            this.isSprinting = (flags & 2) != 0;
+        }
 
         this.targetPosition = nextPos;
         this.targetYaw = nextYaw;
@@ -101,10 +160,55 @@ public class Player extends Entity {
         return from + (diff * alpha);
     }
 
+    public void stepAnimation(float32 dt, float32 horizontalSpeed) {
+        if (dt <= 0.0f) {
+            return;
+        }
+        if (dt > 0.05f) {
+            dt = 0.05f;
+        }
+
+        float32 crouchTarget = 0.0f;
+        if (this.isCrouching) { crouchTarget = 1.0f; }
+        float32 sprintTarget = 0.0f;
+        if (this.isSprinting && !this.isCrouching && horizontalSpeed > 0.2f) { sprintTarget = 1.0f; }
+        float32 blendRate = dt * 10.0f;
+        if (blendRate > 1.0f) { blendRate = 1.0f; }
+
+        this.crouchBlend = this.crouchBlend + ((crouchTarget - this.crouchBlend) * blendRate);
+        this.sprintBlend = this.sprintBlend + ((sprintTarget - this.sprintBlend) * blendRate);
+
+        float32 moveNorm = horizontalSpeed / 6.5f;
+        if (moveNorm > 1.6f) { moveNorm = 1.6f; }
+        if (moveNorm < 0.0f) { moveNorm = 0.0f; }
+        this.animBlend = this.animBlend + ((moveNorm - this.animBlend) * blendRate);
+
+        if (horizontalSpeed > 0.1f) {
+            float32 freq = 8.5f;
+            if (this.isSprinting && !this.isCrouching) {
+                freq = 12.5f;
+            } else if (this.isCrouching) {
+                freq = 6.0f;
+            }
+            this.animPhase = this.animPhase + (dt * freq * (0.4f + (moveNorm * 0.6f)));
+            if (this.animPhase > 62.831853f) {
+                this.animPhase = this.animPhase - 62.831853f;
+            }
+        } else {
+            // Subtle idle breathing cycle.
+            this.animPhase = this.animPhase + (dt * 2.0f);
+            if (this.animPhase > 62.831853f) {
+                this.animPhase = this.animPhase - 62.831853f;
+            }
+        }
+    }
+
     public void interpolateTowardTarget(float32 dt) {
         if (!this.hasTarget) {
             return;
         }
+        float32 prevX = this.position.x;
+        float32 prevZ = this.position.z;
         float32 alpha = dt * 14.0f;
         if (alpha > 1.0f) {
             alpha = 1.0f;
@@ -117,6 +221,13 @@ public class Player extends Entity {
         this.position.z = this.position.z + ((this.targetPosition.z - this.position.z) * alpha);
         this.yaw = this.lerpAngle(this.yaw, this.targetYaw, alpha);
         this.pitch = this.pitch + ((this.targetPitch - this.pitch) * alpha);
+
+        float32 dx = this.position.x - prevX;
+        float32 dz = this.position.z - prevZ;
+        float32 speed = (dt > 0.0001f)
+            ? ((float32)Math::sqrt((float64)((dx * dx) + (dz * dz))) / dt)
+            : 0.0f;
+        this.stepAnimation(dt, speed);
     }
 
     public override void update(Application app) {
@@ -128,20 +239,114 @@ public class Player extends Entity {
         this.syncCameraFromState();
     }
 
-    public override void render(Application app) {
+    private void drawBoxPart(float32 cx, float32 cy, float32 cz, float32 w, float32 h, float32 d, Color fill, Color wire) {
+        Vector3 center = new Vector3(cx, cy, cz);
+        DrawCube(center, w, h, d, fill);
+        DrawCubeWires(center, w + 0.004f, h + 0.004f, d + 0.004f, wire);
+    }
+
+    public void renderModel(bool hideHead) {
         if (this.headless) {
             return;
         }
-        // Simple cube body + facing indicator cube at camera position/direction.
-        Vector3 dir = this.lookDirection();
-        DrawCube(this.position, 0.8f, 0.8f, 0.8f, Color::SKYBLUE);
-        DrawCubeWires(this.position, 0.82f, 0.82f, 0.82f, Color::DARKBLUE);
 
-        Vector3 frontPos = new Vector3(
-            this.position.x + (dir.x * 0.65f),
-            this.position.y + (dir.y * 0.65f),
-            this.position.z + (dir.z * 0.65f)
-        );
-        DrawCube(frontPos, 0.25f, 0.25f, 0.25f, Color::YELLOW);
+        Color skin = new Color((uint8)226, (uint8)180, (uint8)144, (uint8)255);
+        Color hair = new Color((uint8)78, (uint8)52, (uint8)34, (uint8)255);
+        Color shirt = new Color((uint8)56, (uint8)148, (uint8)196, (uint8)255);
+        Color pants = new Color((uint8)58, (uint8)70, (uint8)138, (uint8)255);
+        Color shoe = new Color((uint8)62, (uint8)56, (uint8)54, (uint8)255);
+        Color wire = new Color((uint8)25, (uint8)25, (uint8)30, (uint8)110);
+        Color eyeWhite = new Color((uint8)245, (uint8)245, (uint8)245, (uint8)255);
+        Color pupil = new Color((uint8)45, (uint8)60, (uint8)120, (uint8)255);
+
+        float32 sinP = (float32)Math::sin((float64)this.animPhase);
+        float32 walkSwing = sinP * this.animBlend;
+        float32 idleBreath = sinP * (1.0f - this.animBlend);
+
+        // Distinct amplitudes for idle, crouch-walk, walk, and sprint/run.
+        float32 legDeg = walkSwing * (28.0f + (this.sprintBlend * 22.0f) - (this.crouchBlend * 12.0f));
+        float32 armDeg = walkSwing * (26.0f + (this.sprintBlend * 24.0f) - (this.crouchBlend * 10.0f));
+        if (this.animBlend < 0.05f) {
+            armDeg = armDeg + (idleBreath * 3.0f);
+        }
+
+        // Torso leans slightly forward while running, more deeply while crouching.
+        float32 bodyLeanDeg = (this.sprintBlend * 10.0f) + (this.crouchBlend * 26.0f);
+        float32 crouchDrop = this.crouchBlend * 0.24f;
+        float32 feetY = this.position.y - this.currentEyeHeight();
+        float32 yawDeg = this.yaw * Player::RAD_TO_DEG;
+        float32 pitchDeg = -(this.pitch * Player::RAD_TO_DEG);
+
+        rlPushMatrix();
+        rlTranslatef(this.position.x, feetY, this.position.z);
+        rlRotatef(yawDeg, 0.0f, 1.0f, 0.0f);
+
+        // Hip height sits at 0.72m above feet (slightly lower when crouching).
+        float32 hipY = 0.72f - (crouchDrop * 0.35f);
+
+        // Left leg (pivots at hip)
+        rlPushMatrix();
+        rlTranslatef(-0.125f, hipY, -crouchDrop * 0.35f);
+        rlRotatef(legDeg + (this.crouchBlend * 10.0f), 1.0f, 0.0f, 0.0f);
+        this.drawBoxPart(0.0f, -0.31f, 0.0f, 0.22f, 0.62f, 0.22f, pants, wire);
+        this.drawBoxPart(0.0f, -0.66f, 0.02f, 0.22f, 0.12f, 0.26f, shoe, wire);
+        rlPopMatrix();
+
+        // Right leg (pivots at hip)
+        rlPushMatrix();
+        rlTranslatef(0.125f, hipY, -crouchDrop * 0.35f);
+        rlRotatef(-legDeg + (this.crouchBlend * 10.0f), 1.0f, 0.0f, 0.0f);
+        this.drawBoxPart(0.0f, -0.31f, 0.0f, 0.22f, 0.62f, 0.22f, pants, wire);
+        this.drawBoxPart(0.0f, -0.66f, 0.02f, 0.22f, 0.12f, 0.26f, shoe, wire);
+        rlPopMatrix();
+
+        // Upper body group (torso, arms, head) pivots at hip for run/crouch lean.
+        rlPushMatrix();
+        rlTranslatef(0.0f, hipY, -crouchDrop * 0.35f);
+        rlRotatef(bodyLeanDeg, 1.0f, 0.0f, 0.0f);
+
+        // Torso
+        this.drawBoxPart(0.0f, 0.34f, 0.0f, 0.48f, 0.68f, 0.24f, shirt, wire);
+
+        // Left arm (pivots at shoulder, opposite leg swing)
+        rlPushMatrix();
+        rlTranslatef(-0.35f, 0.60f, 0.0f);
+        rlRotatef(-armDeg, 1.0f, 0.0f, 0.0f);
+        rlRotatef(2.0f + (idleBreath * 1.5f), 0.0f, 0.0f, 1.0f);
+        this.drawBoxPart(0.0f, -0.20f, 0.0f, 0.20f, 0.36f, 0.20f, shirt, wire);
+        this.drawBoxPart(0.0f, -0.49f, 0.0f, 0.19f, 0.24f, 0.19f, skin, wire);
+        rlPopMatrix();
+
+        // Right arm (pivots at shoulder)
+        rlPushMatrix();
+        rlTranslatef(0.35f, 0.60f, 0.0f);
+        rlRotatef(armDeg, 1.0f, 0.0f, 0.0f);
+        rlRotatef(-2.0f - (idleBreath * 1.5f), 0.0f, 0.0f, 1.0f);
+        this.drawBoxPart(0.0f, -0.20f, 0.0f, 0.20f, 0.36f, 0.20f, shirt, wire);
+        this.drawBoxPart(0.0f, -0.49f, 0.0f, 0.19f, 0.24f, 0.19f, skin, wire);
+        rlPopMatrix();
+
+        // Head (counter-rotates body lean slightly and follows pitch)
+        if (!hideHead) {
+            rlPushMatrix();
+            rlTranslatef(0.0f, 0.68f, 0.0f);
+            rlRotatef(pitchDeg - bodyLeanDeg, 1.0f, 0.0f, 0.0f);
+            this.drawBoxPart(0.0f, 0.23f, 0.0f, 0.46f, 0.46f, 0.46f, skin, wire);
+            // Hair cap
+            this.drawBoxPart(0.0f, 0.41f, -0.02f, 0.48f, 0.12f, 0.48f, hair, wire);
+            // Eyes on +Z front face
+            DrawCube(new Vector3(-0.10f, 0.24f, 0.235f), 0.09f, 0.06f, 0.02f, eyeWhite);
+            DrawCube(new Vector3(0.10f, 0.24f, 0.235f), 0.09f, 0.06f, 0.02f, eyeWhite);
+            DrawCube(new Vector3(-0.10f, 0.24f, 0.246f), 0.045f, 0.055f, 0.015f, pupil);
+            DrawCube(new Vector3(0.10f, 0.24f, 0.246f), 0.045f, 0.055f, 0.015f, pupil);
+            rlPopMatrix();
+        }
+
+        rlPopMatrix();
+        rlPopMatrix();
+    }
+
+    public override void render(Application app) {
+        this.renderModel(false);
     }
 }

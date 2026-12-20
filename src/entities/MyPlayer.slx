@@ -12,11 +12,13 @@ public class MyPlayer extends Player {
     public static float32 GRAVITY = -26.0f;
     public static float32 MAX_FALL_SPEED = -45.0f;
     public static float32 JUMP_VELOCITY = 9.2f;
+    public static float32 CROUCH_SPEED = 3.2f;
     public static float32 WALK_SPEED = 6.5f;
     public static float32 SPRINT_SPEED = 10.5f;
     public static float32 FLY_SPEED = 18.0f;
     public static float32 FLY_SPRINT_SPEED = 34.0f;
     public static float32 MOUSE_SENSITIVITY = 0.0028f;
+    public static float64 DOUBLE_TAP_WINDOW_SECS = 0.30;
 
     private World world;
     private Client client;
@@ -31,6 +33,10 @@ public class MyPlayer extends Player {
     public BlockHit currentTarget;
     private Instant lastSyncQueued;
     private bool pendingSyncDirty;
+    private float64 lastWTapTime;
+    private bool sprintLatch;
+    private bool prevCrouching;
+    private bool prevSprinting;
 
     public MyPlayer(int64 uuid, int64 ownerClientId, Vector3 spawnPosition, World world, Client client) : super(uuid, ownerClientId, spawnPosition, false) {
         this.world = world;
@@ -46,6 +52,10 @@ public class MyPlayer extends Player {
         this.currentTarget = null;
         this.lastSyncQueued = Instant::now();
         this.pendingSyncDirty = false;
+        this.lastWTapTime = -10.0;
+        this.sprintLatch = false;
+        this.prevCrouching = false;
+        this.prevSprinting = false;
         this.syncCameraFromState();
     }
 
@@ -272,7 +282,19 @@ public class MyPlayer extends Player {
         float32 moveX = 0.0f;
         float32 moveZ = 0.0f;
 
-        if (IsKeyDown(KeyboardKey::KEY_W)) {
+        bool wDown = IsKeyDown(KeyboardKey::KEY_W);
+        if (IsKeyPressed(KeyboardKey::KEY_W)) {
+            float64 nowSec = GetTime();
+            if ((nowSec - this.lastWTapTime) <= MyPlayer::DOUBLE_TAP_WINDOW_SECS) {
+                this.sprintLatch = true;
+            }
+            this.lastWTapTime = nowSec;
+        }
+        if (!wDown) {
+            this.sprintLatch = false;
+        }
+
+        if (wDown) {
             moveX = moveX + sinYaw;
             moveZ = moveZ + cosYaw;
         }
@@ -295,10 +317,22 @@ public class MyPlayer extends Player {
             moveZ = moveZ / horizLen;
         }
 
-        bool sprinting = IsKeyDown(KeyboardKey::KEY_LEFT_CONTROL);
-        float32 speed = this.flyMode
-            ? (sprinting ? MyPlayer::FLY_SPRINT_SPEED : MyPlayer::FLY_SPEED)
-            : (sprinting ? MyPlayer::SPRINT_SPEED : MyPlayer::WALK_SPEED);
+        bool crouching = !this.flyMode && IsKeyDown(KeyboardKey::KEY_LEFT_SHIFT);
+        if (crouching) {
+            this.sprintLatch = false;
+        }
+        bool sprinting = wDown && !crouching && (this.sprintLatch || IsKeyDown(KeyboardKey::KEY_LEFT_CONTROL));
+        this.isCrouching = crouching;
+        this.isSprinting = sprinting;
+
+        float32 speed = MyPlayer::WALK_SPEED;
+        if (this.flyMode) {
+            speed = sprinting ? MyPlayer::FLY_SPRINT_SPEED : MyPlayer::FLY_SPEED;
+        } else if (crouching) {
+            speed = MyPlayer::CROUCH_SPEED;
+        } else if (sprinting) {
+            speed = MyPlayer::SPRINT_SPEED;
+        }
 
         float32 dx = moveX * speed * dt;
         float32 dz = moveZ * speed * dt;
@@ -335,13 +369,31 @@ public class MyPlayer extends Player {
             this.moveAxisWithCollision(cm, dx, dy, dz);
         }
 
+        // Smoothly animate our own model using actual horizontal displacement.
+        float32 actualDx = this.position.x - prevX;
+        float32 actualDz = this.position.z - prevZ;
+        float32 actualSpeed = (dt > 0.0001f)
+            ? ((float32)Math::sqrt((float64)((actualDx * actualDx) + (actualDz * actualDz))) / dt)
+            : 0.0f;
+        this.stepAnimation(dt, actualSpeed);
+
         this.syncCameraFromState();
+        // Lower camera slightly during crouch (while keeping physics feet anchored on ground).
+        if (this.camera != null) {
+            float32 eyeDrop = Player::EYE_HEIGHT - this.currentEyeHeight();
+            this.camera.position.y = this.camera.position.y - eyeDrop;
+            this.camera.target.y = this.camera.target.y - eyeDrop;
+        }
 
         bool moved = (this.position.x != prevX)
             || (this.position.y != prevY)
             || (this.position.z != prevZ)
             || (this.yaw != prevYaw)
-            || (this.pitch != prevPitch);
+            || (this.pitch != prevPitch)
+            || (this.isCrouching != this.prevCrouching)
+            || (this.isSprinting != this.prevSprinting);
+        this.prevCrouching = this.isCrouching;
+        this.prevSprinting = this.isSprinting;
 
         if (this.world != null) {
             int32 oldCx = this.chunkX;
@@ -413,7 +465,8 @@ public class MyPlayer extends Player {
         }
     }
 
-    // Do not draw our own cube inside the first-person camera lens.
+    // Render our own articulated body (skip head since the camera sits just in front of it).
     public override void render(Application app) {
+        this.renderModel(true);
     }
 }
