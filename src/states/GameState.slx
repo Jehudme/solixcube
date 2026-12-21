@@ -375,8 +375,7 @@ public class GameState implements State {
         if (this.localPlayer != null) {
             this.localPlayer.inputLocked = termOpen;
         }
-        bool shouldLockCursor = this.active && !termOpen && (this.localPlayer == null || !this.localPlayer.rtsMode);
-        this.setCursorLocked(shouldLockCursor);
+        this.setCursorLocked(this.active && !termOpen);
 
         if (!termOpen && !termHandled && IsKeyPressed(KeyboardKey::KEY_ESCAPE)) {
             Logger::info("UI", "GameState: open PauseState via ESC");
@@ -418,7 +417,7 @@ public class GameState implements State {
 
         if (this.localPlayer != null && this.localPlayer.camera != null && this.world != null) {
             BeginMode3D(this.localPlayer.camera);
-            this.world.renderWithCamera(app, this.localPlayer.camera.position, this.localPlayer.activeCameraLookDirection());
+            this.world.renderWithCamera(app, this.localPlayer.camera.position, this.localPlayer.lookDirection());
             if (this.localPlayer.currentTarget != null) {
                 BlockHit hit = this.localPlayer.currentTarget;
                 Vector3 center = new Vector3(
@@ -426,34 +425,20 @@ public class GameState implements State {
                     ((float32)hit.by + 0.5f) * BLOCK_DIMENSIONS.y,
                     ((float32)hit.bz + 0.5f) * BLOCK_DIMENSIONS.z
                 );
-                Color wireCol = this.localPlayer.rtsMode ? Color::YELLOW : Color::BLACK;
-                DrawCubeWires(center, BLOCK_DIMENSIONS.x + 0.02f, BLOCK_DIMENSIONS.y + 0.02f, BLOCK_DIMENSIONS.z + 0.02f, wireCol);
-            }
-            if (this.localPlayer.rtsMode && this.localPlayer.rtsHasMoveTarget) {
-                Vector3 marker = new Vector3(
-                    this.localPlayer.rtsMoveTarget.x,
-                    this.localPlayer.rtsMoveTarget.y + 0.06f,
-                    this.localPlayer.rtsMoveTarget.z
-                );
-                DrawCube(marker, 0.72f, 0.08f, 0.72f, new Color((uint8)80, (uint8)235, (uint8)120, (uint8)180));
-                DrawCubeWires(marker, 0.76f, 0.10f, 0.76f, Color::GREEN);
+                DrawCubeWires(center, BLOCK_DIMENSIONS.x + 0.02f, BLOCK_DIMENSIONS.y + 0.02f, BLOCK_DIMENSIONS.z + 0.02f, Color::BLACK);
             }
             EndMode3D();
         }
 
-        // Crosshair (FPS only) + selected block / controls bar (when terminal is closed).
+        // Crosshair + selected block indicator (only when terminal is closed).
         if (this.localPlayer != null && (this.terminal == null || !this.terminal.isOpen())) {
-            if (!this.localPlayer.rtsMode) {
-                int32 cx = GetScreenWidth() / 2;
-                int32 cy = GetScreenHeight() / 2;
-                DrawLine(cx - 7, cy, cx + 7, cy, Color::RAYWHITE);
-                DrawLine(cx, cy - 7, cx, cy + 7, Color::RAYWHITE);
-            }
+            int32 cx = GetScreenWidth() / 2;
+            int32 cy = GetScreenHeight() / 2;
+            DrawLine(cx - 7, cy, cx + 7, cy, Color::RAYWHITE);
+            DrawLine(cx, cy - 7, cx, cy + 7, Color::RAYWHITE);
             BlockModel sel = BlockModelRegistry::getModelById((int32)this.localPlayer.selectedBlockId);
             if (sel != null) {
-                string selLabel = this.localPlayer.rtsMode
-                    ? ("RTS  |  Block: " + sel.name + "  [WASD Pan | Wheel Zoom | Q/E or MMB Rotate | RMB Move | LMB Break | Shift+LMB Place | Space Center | F4 FPS]")
-                    : ("Block: " + sel.name + "  [LMB Break | RMB/E Place | 1-9 Select | F4 RTS | /fly]");
+                string selLabel = "Block: " + sel.name + "  [LMB Break | RMB/E Place | 1-9 Select | /fly]";
                 int32 lw = MeasureText(selLabel, 14);
                 int32 lx = (GetScreenWidth() - lw) / 2;
                 int32 ly = GetScreenHeight() - 28;

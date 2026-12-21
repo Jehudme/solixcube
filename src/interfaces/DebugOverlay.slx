@@ -167,11 +167,10 @@ public class DebugOverlay implements Node {
         ly = ly + lineStep;
 
         this.drawLeftLine(
-            "View: " + (player.rtsMode ? "RTS" : "FPS")
-                + "  Physics: " + (player.flyMode ? "FLY" : (player.isCrouching ? "CROUCH" : (player.isSprinting ? "RUN" : "WALK")))
+            "Physics: " + (player.flyMode ? "FLY" : (player.isCrouching ? "CROUCH" : (player.isSprinting ? "RUN" : "WALK")))
                 + "  onGround=" + player.onGround
                 + "  velY=" + DebugOverlay::fmt2((float64)player.velY),
-            ly, fontSize, player.flyMode ? Color::YELLOW : (player.rtsMode ? Color::GREEN : Color::RAYWHITE)
+            ly, fontSize, player.flyMode ? Color::YELLOW : Color::RAYWHITE
         );
         ly = ly + lineStep + 4;
 
