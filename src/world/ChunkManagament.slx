@@ -656,6 +656,10 @@ public class ChunkManagement implements Node {
 
     // DDA voxel raycast over already-loaded chunks (safe for per-frame F3 overlay).
     public BlockHit findBlock(Vector3 origin, Vector3 direction) {
+        return this.findBlockWithMaxDist(origin, direction, this.raycastMaxDistance);
+    }
+
+    public BlockHit findBlockWithMaxDist(Vector3 origin, Vector3 direction, float32 maxDistance) {
         int32 vx = floorToInt(origin.x / BLOCK_DIMENSIONS.x);
         int32 vy = floorToInt(origin.y / BLOCK_DIMENSIONS.y);
         int32 vz = floorToInt(origin.z / BLOCK_DIMENSIONS.z);
@@ -695,7 +699,7 @@ public class ChunkManagement implements Node {
         int32 prevVz = vz;
         BLOCK_FACE hitFace = BLOCK_FACE::TOP;
 
-        while (traveled <= this.raycastMaxDistance) {
+        while (traveled <= maxDistance) {
             uint8 id = this.getLoadedBlockId(vx, vy, vz);
             if (id != (uint8)0) {
                 BlockModel model = BlockModelRegistry::getModelById((int32)id);

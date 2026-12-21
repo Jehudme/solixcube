@@ -177,6 +177,22 @@ public class TerminalDispatchBridge {
         int32 count = TerminalDispatchBridge::activePlayer.getWorld().getChunkManager().reloadAllChunks();
         ctx.reply("Reloading " + count + " chunk(s)...");
     }
+
+    public static void handleRts(CommandContext ctx) {
+        if (TerminalDispatchBridge::activePlayer == null) {
+            ctx.reply_error("No active player");
+            return;
+        }
+        string mode = ctx.get_string("mode");
+        bool nextRts = !TerminalDispatchBridge::activePlayer.rtsMode;
+        if (mode == "on") {
+            nextRts = true;
+        } else if (mode == "off") {
+            nextRts = false;
+        }
+        TerminalDispatchBridge::activePlayer.setRtsMode(nextRts);
+        ctx.reply(nextRts ? "RTS view: ON" : "RTS view: OFF");
+    }
 }
 
 public class TerminalOverlay implements Node {
@@ -328,6 +344,13 @@ public class TerminalOverlay implements Node {
                 .add_alias("reloadchunks")
                 .add_alias("rl")
                 .on_execute(TerminalDispatchBridge::handleReload)
+        );
+
+        app.register(
+            new Command("rts")
+                .about("Toggle or set RTS overhead camera mode")
+                .arg(Arg::string_arg("mode").default_value("toggle").choice("toggle").choice("on").choice("off").help("on, off, or toggle"))
+                .on_execute(TerminalDispatchBridge::handleRts)
         );
 
         return app;

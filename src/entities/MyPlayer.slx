@@ -38,6 +38,18 @@ public class MyPlayer extends Player {
     private bool prevCrouching;
     private bool prevSprinting;
 
+    // Toggleable RTS camera & unit command state (F4 or /rts).
+    public bool rtsMode;
+    public Vector3 rtsFocus;
+    public float32 rtsDistance;
+    public float32 rtsYaw;
+    public float32 rtsPitch;
+    public bool rtsHasMoveTarget;
+    public Vector3 rtsMoveTarget;
+    public int32 rtsTargetBx;
+    public int32 rtsTargetBy;
+    public int32 rtsTargetBz;
+
     public MyPlayer(int64 uuid, int64 ownerClientId, Vector3 spawnPosition, World world, Client client) : super(uuid, ownerClientId, spawnPosition, false) {
         this.world = world;
         this.client = client;
@@ -56,6 +68,16 @@ public class MyPlayer extends Player {
         this.sprintLatch = false;
         this.prevCrouching = false;
         this.prevSprinting = false;
+        this.rtsMode = false;
+        this.rtsFocus = new Vector3(spawnPosition.x, spawnPosition.y - MyPlayer::EYE_HEIGHT, spawnPosition.z);
+        this.rtsDistance = 26.0f;
+        this.rtsYaw = 0.785398f;
+        this.rtsPitch = 0.85f;
+        this.rtsHasMoveTarget = false;
+        this.rtsMoveTarget = new Vector3(spawnPosition.x, spawnPosition.y - MyPlayer::EYE_HEIGHT, spawnPosition.z);
+        this.rtsTargetBx = 0;
+        this.rtsTargetBy = 0;
+        this.rtsTargetBz = 0;
         this.syncCameraFromState();
     }
 
@@ -91,6 +113,262 @@ public class MyPlayer extends Player {
         this.velY = 0.0f;
         if (enabled) {
             this.onGround = false;
+        }
+    }
+
+    public void setRtsMode(bool enabled) {
+        if (this.rtsMode == enabled) {
+            return;
+        }
+        this.rtsMode = enabled;
+        if (enabled) {
+            this.rtsFocus = new Vector3(this.position.x, this.position.y - MyPlayer::EYE_HEIGHT, this.position.z);
+            this.rtsHasMoveTarget = false;
+            this.isCrouching = false;
+            this.isSprinting = false;
+            this.syncRtsCamera();
+        } else {
+            this.rtsHasMoveTarget = false;
+            this.skipMouseFrames = 2;
+            this.syncCameraFromState();
+        }
+        Logger::info("UI", "MyPlayer: RTS mode=" + this.rtsMode);
+    }
+
+    public void syncRtsCamera() {
+        if (this.camera == null) {
+            return;
+        }
+        float32 cosP = (float32)Math::cos((float64)this.rtsPitch);
+        float32 sinP = (float32)Math::sin((float64)this.rtsPitch);
+        float32 sinY = (float32)Math::sin((float64)this.rtsYaw);
+        float32 cosY = (float32)Math::cos((float64)this.rtsYaw);
+        float32 offsetH = this.rtsDistance * cosP;
+        float32 camX = this.rtsFocus.x + (sinY * offsetH);
+        float32 camY = this.rtsFocus.y + (this.rtsDistance * sinP);
+        float32 camZ = this.rtsFocus.z + (cosY * offsetH);
+        this.camera.position = new Vector3(camX, camY, camZ);
+        this.camera.target = new Vector3(this.rtsFocus.x, this.rtsFocus.y, this.rtsFocus.z);
+    }
+
+    public Vector3 activeCameraLookDirection() {
+        if (this.rtsMode && this.camera != null) {
+            float32 dx = this.camera.target.x - this.camera.position.x;
+            float32 dy = this.camera.target.y - this.camera.position.y;
+            float32 dz = this.camera.target.z - this.camera.position.z;
+            float32 len = (float32)Math::sqrt((float64)((dx * dx) + (dy * dy) + (dz * dz)));
+            if (len > 0.0001f) {
+                return new Vector3(dx / len, dy / len, dz / len);
+            }
+        }
+        return this.lookDirection();
+    }
+
+    private void updateRts(float32 dt) {
+        float32 prevX = this.position.x;
+        float32 prevY = this.position.y;
+        float32 prevZ = this.position.z;
+        float32 prevYaw = this.yaw;
+        float32 prevPitch = this.pitch;
+
+        // Scroll zoom.
+        float32 wheel = GetMouseWheelMove();
+        if (wheel != 0.0f) {
+            this.rtsDistance = this.rtsDistance - (wheel * 2.5f);
+            if (this.rtsDistance < 8.0f) { this.rtsDistance = 8.0f; }
+            if (this.rtsDistance > 72.0f) { this.rtsDistance = 72.0f; }
+        }
+
+        // Q/E keyboard rotation and middle-mouse drag orbit.
+        if (IsKeyDown(KeyboardKey::KEY_Q)) { this.rtsYaw = this.rtsYaw + (1.8f * dt); }
+        if (IsKeyDown(KeyboardKey::KEY_E)) { this.rtsYaw = this.rtsYaw - (1.8f * dt); }
+        if (IsMouseButtonDown(MouseButton::MOUSE_BUTTON_MIDDLE)) {
+            Vector2 md = GetMouseDelta();
+            if (absFloat(md.x) < 250.0f && absFloat(md.y) < 250.0f) {
+                this.rtsYaw = this.rtsYaw - (md.x * 0.006f);
+                this.rtsPitch = this.rtsPitch + (md.y * 0.005f);
+                if (this.rtsPitch < 0.35f) { this.rtsPitch = 0.35f; }
+                if (this.rtsPitch > 1.42f) { this.rtsPitch = 1.42f; }
+            }
+        }
+
+        // Pan focus horizontally relative to camera yaw (scales with zoom distance).
+        float32 sinY = (float32)Math::sin((float64)this.rtsYaw);
+        float32 cosY = (float32)Math::cos((float64)this.rtsYaw);
+        float32 fwdX = -sinY;
+        float32 fwdZ = -cosY;
+        float32 rightX = cosY;
+        float32 rightZ = -sinY;
+
+        float32 panX = 0.0f;
+        float32 panZ = 0.0f;
+        if (IsKeyDown(KeyboardKey::KEY_W) || IsKeyDown(KeyboardKey::KEY_UP))    { panX = panX + fwdX; panZ = panZ + fwdZ; }
+        if (IsKeyDown(KeyboardKey::KEY_S) || IsKeyDown(KeyboardKey::KEY_DOWN))  { panX = panX - fwdX; panZ = panZ - fwdZ; }
+        if (IsKeyDown(KeyboardKey::KEY_D) || IsKeyDown(KeyboardKey::KEY_RIGHT)) { panX = panX + rightX; panZ = panZ + rightZ; }
+        if (IsKeyDown(KeyboardKey::KEY_A) || IsKeyDown(KeyboardKey::KEY_LEFT))  { panX = panX - rightX; panZ = panZ - rightZ; }
+
+        float32 panLen = (float32)Math::sqrt((float64)((panX * panX) + (panZ * panZ)));
+        if (panLen > 0.0001f) {
+            float32 panSpeed = this.rtsDistance * 1.15f;
+            if (IsKeyDown(KeyboardKey::KEY_LEFT_SHIFT)) {
+                panSpeed = panSpeed * 2.0f;
+            }
+            this.rtsFocus.x = this.rtsFocus.x + ((panX / panLen) * panSpeed * dt);
+            this.rtsFocus.z = this.rtsFocus.z + ((panZ / panLen) * panSpeed * dt);
+        }
+
+        // Space snaps camera back onto player unit.
+        if (IsKeyPressed(KeyboardKey::KEY_SPACE)) {
+            this.rtsFocus.x = this.position.x;
+            this.rtsFocus.y = this.position.y - MyPlayer::EYE_HEIGHT;
+            this.rtsFocus.z = this.position.z;
+        }
+
+        // Gently track terrain height under RTS focus point so hills stay framed.
+        if (this.world != null) {
+            int32 sy = this.world.getGenerator().surfaceHeightAt(floorToInt(this.rtsFocus.x), floorToInt(this.rtsFocus.z));
+            float32 targetFocusY = (float32)(sy - (CHUNK_HEIGHT / 2) + 1);
+            float32 yAlpha = dt * 6.0f;
+            if (yAlpha > 1.0f) { yAlpha = 1.0f; }
+            this.rtsFocus.y = this.rtsFocus.y + ((targetFocusY - this.rtsFocus.y) * yAlpha);
+        }
+
+        this.syncRtsCamera();
+
+        // Block palette selection (1-9) works in RTS mode too.
+        if (IsKeyPressed(KeyboardKey::KEY_ONE))   { this.selectedBlockId = (uint8)BLOCK_TYPE::DIRT; }
+        if (IsKeyPressed(KeyboardKey::KEY_TWO))   { this.selectedBlockId = (uint8)BLOCK_TYPE::GRASS; }
+        if (IsKeyPressed(KeyboardKey::KEY_THREE)) { this.selectedBlockId = (uint8)BLOCK_TYPE::STONE; }
+        if (IsKeyPressed(KeyboardKey::KEY_FOUR))  { this.selectedBlockId = (uint8)BLOCK_TYPE::SAND; }
+        if (IsKeyPressed(KeyboardKey::KEY_FIVE))  { this.selectedBlockId = (uint8)BLOCK_TYPE::WOOD; }
+        if (IsKeyPressed(KeyboardKey::KEY_SIX))   { this.selectedBlockId = (uint8)BLOCK_TYPE::LOG; }
+        if (IsKeyPressed(KeyboardKey::KEY_SEVEN)) { this.selectedBlockId = (uint8)BLOCK_TYPE::BRICK; }
+        if (IsKeyPressed(KeyboardKey::KEY_EIGHT)) { this.selectedBlockId = (uint8)BLOCK_TYPE::GLASS; }
+        if (IsKeyPressed(KeyboardKey::KEY_NINE))  { this.selectedBlockId = (uint8)BLOCK_TYPE::ICE; }
+
+        // Raycast from mouse cursor into the voxel world.
+        if (this.world != null && this.camera != null) {
+            ChunkManagement cm = this.world.getChunkManager();
+            Ray pickRay = GetScreenToWorldRay(GetMousePosition(), this.camera);
+            this.currentTarget = cm.findBlockWithMaxDist(pickRay.position, pickRay.direction, 140.0f);
+
+            if (this.currentTarget != null) {
+                if (IsMouseButtonPressed(MouseButton::MOUSE_BUTTON_RIGHT)) {
+                    // Right-click orders the player unit to walk/run to that tile.
+                    this.rtsTargetBx = this.currentTarget.neighborBx;
+                    this.rtsTargetBy = this.currentTarget.neighborBy;
+                    this.rtsTargetBz = this.currentTarget.neighborBz;
+                    this.rtsMoveTarget = new Vector3(
+                        ((float32)this.rtsTargetBx + 0.5f) * BLOCK_DIMENSIONS.x,
+                        ((float32)this.rtsTargetBy) * BLOCK_DIMENSIONS.y,
+                        ((float32)this.rtsTargetBz + 0.5f) * BLOCK_DIMENSIONS.z
+                    );
+                    this.rtsHasMoveTarget = true;
+                } else if (IsMouseButtonPressed(MouseButton::MOUSE_BUTTON_LEFT)) {
+                    if (IsKeyDown(KeyboardKey::KEY_LEFT_SHIFT)) {
+                        int32 nbx = this.currentTarget.neighborBx;
+                        int32 nby = this.currentTarget.neighborBy;
+                        int32 nbz = this.currentTarget.neighborBz;
+                        if (this.flyMode || !this.overlapsBlock(nbx, nby, nbz)) {
+                            this.applyLocalAndSendBlock(nbx, nby, nbz, this.selectedBlockId);
+                        }
+                    } else {
+                        this.applyLocalAndSendBlock(this.currentTarget.bx, this.currentTarget.by, this.currentTarget.bz, (uint8)0);
+                    }
+                }
+            }
+        }
+
+        // Move the player unit autonomously toward the clicked RTS target with gravity & auto-step.
+        float32 dx = 0.0f;
+        float32 dz = 0.0f;
+        float32 dy = 0.0f;
+        this.isCrouching = false;
+        this.isSprinting = false;
+
+        if (this.rtsHasMoveTarget) {
+            float32 toX = this.rtsMoveTarget.x - this.position.x;
+            float32 toZ = this.rtsMoveTarget.z - this.position.z;
+            float32 dist = (float32)Math::sqrt((float64)((toX * toX) + (toZ * toZ)));
+            if (dist <= 0.35f) {
+                this.rtsHasMoveTarget = false;
+            } else {
+                float32 dirX = toX / dist;
+                float32 dirZ = toZ / dist;
+                float32 moveSpeed = MyPlayer::WALK_SPEED;
+                if (dist > 8.0f) {
+                    this.isSprinting = true;
+                    moveSpeed = MyPlayer::SPRINT_SPEED;
+                }
+                dx = dirX * moveSpeed * dt;
+                dz = dirZ * moveSpeed * dt;
+                this.yaw = (float32)Math::atan2((float64)dirX, (float64)dirZ);
+                this.pitch = 0.0f;
+            }
+        }
+
+        if (this.world != null) {
+            ChunkManagement cm = this.world.getChunkManager();
+            if (this.isCurrentChunkReady(cm)) {
+                bool blockedHoriz = false;
+                if (dx != 0.0f || dz != 0.0f) {
+                    if (this.isPlayerBoxColliding(cm, this.position.x + dx, this.position.y, this.position.z + dz)) {
+                        blockedHoriz = true;
+                    }
+                }
+                if (blockedHoriz && this.onGround) {
+                    // Auto-jump over 1-block voxel steps while navigating in RTS mode.
+                    this.velY = MyPlayer::JUMP_VELOCITY;
+                    this.onGround = false;
+                }
+                this.velY = this.velY + (MyPlayer::GRAVITY * dt);
+                if (this.velY < MyPlayer::MAX_FALL_SPEED) {
+                    this.velY = MyPlayer::MAX_FALL_SPEED;
+                }
+                dy = this.velY * dt;
+            } else {
+                this.velY = 0.0f;
+                dx = 0.0f;
+                dz = 0.0f;
+            }
+            this.moveAxisWithCollision(cm, dx, dy, dz);
+        }
+
+        float32 actualDx = this.position.x - prevX;
+        float32 actualDz = this.position.z - prevZ;
+        float32 actualSpeed = (dt > 0.0001f)
+            ? ((float32)Math::sqrt((float64)((actualDx * actualDx) + (actualDz * actualDz))) / dt)
+            : 0.0f;
+        this.stepAnimation(dt, actualSpeed);
+
+        bool moved = (this.position.x != prevX)
+            || (this.position.y != prevY)
+            || (this.position.z != prevZ)
+            || (this.yaw != prevYaw)
+            || (this.pitch != prevPitch)
+            || (this.isCrouching != this.prevCrouching)
+            || (this.isSprinting != this.prevSprinting);
+        this.prevCrouching = this.isCrouching;
+        this.prevSprinting = this.isSprinting;
+
+        if (this.world != null) {
+            int32 oldCx = this.chunkX;
+            int32 oldCz = this.chunkZ;
+            this.world.getChunkManager().syncEntityChunk(this);
+            if (this.anchorId > 0L && (this.chunkX != oldCx || this.chunkZ != oldCz)) {
+                this.world.getChunkManager().setAnchorPosition(this.anchorId, this.position);
+            }
+        }
+        if (moved) {
+            this.dirty = true;
+            this.pendingSyncDirty = true;
+        }
+        if (this.pendingSyncDirty && this.client != null && this.client.isConnected()) {
+            if (this.lastSyncQueued.elapsed_millis() >= Client::SYNC_INTERVAL_MS) {
+                this.pendingSyncDirty = false;
+                this.lastSyncQueued = Instant::now();
+                this.client.queuePlayerSync(new PlayerSyncPacket(this.uuid, this.serialize()));
+            }
         }
     }
 
@@ -245,6 +523,9 @@ public class MyPlayer extends Player {
             this.showDebug = !this.showDebug;
             Logger::debug("UI", "MyPlayer: F3 debug overlay=" + this.showDebug);
         }
+        if (IsKeyPressed(KeyboardKey::KEY_F4)) {
+            this.setRtsMode(!this.rtsMode);
+        }
 
         float32 dt = GetFrameTime();
         if (dt <= 0.0f) {
@@ -252,6 +533,11 @@ public class MyPlayer extends Player {
         }
         if (dt > 0.05f) {
             dt = 0.05f;
+        }
+
+        if (this.rtsMode) {
+            this.updateRts(dt);
+            return;
         }
 
         float32 prevX = this.position.x;
@@ -469,8 +755,8 @@ public class MyPlayer extends Player {
         }
     }
 
-    // Render our own articulated body (skip head since the camera sits just in front of it).
+    // Render full model (including head) in RTS view; skip head only in first-person view.
     public override void render(Application app) {
-        this.renderModel(true);
+        this.renderModel(!this.rtsMode);
     }
 }
