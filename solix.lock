@@ -3,21 +3,28 @@ version = 1
 
 [packages.raylib]
 name = "raylib"
-version = "6.4.0"
+version = "6.4.2"
 github = "Jehudme/solix-raylib"
 profile = "release"
-sha256 = "ade5e4c1cb00dddfcb29f2262dd42e5abbd79d8617c6fc441e1e83fbd2a2100a"
+sha256 = "40080800553746558356646f034d95bcfd1064f412732f40c1cd94bbeb1007fd"
 
 [packages.solix]
 name = "solix"
-version = "4.0.1"
+version = "4.0.2"
 github = "Jehudme/solix-standart"
 profile = "release"
-sha256 = "d7ccdc12072843233c29df9719483128152432e52540ad474133ee0c61adf63b"
+sha256 = "8f77bcf53d5f678893366011f4f3e8cc2229fd09c99c6c7b3c71bb647b4ff2eb"
 
 [packages.solix_cli]
 name = "solix_cli"
-version = "0.1.1"
+version = "0.2.0"
 github = "Jehudme/solix-cli"
 profile = "release"
-sha256 = "b91900d072ed0cece236c02dd6a9acba6ce4e9880b2d78e11a7588320e336dff"
+sha256 = "5c1cd667d09d3a37fb41ce2609b16bb26793d1f277f765fa1c8605e6ce4f35a5"
+
+[packages.solix_test]
+name = "solix_test"
+version = "0.1.2"
+github = "Jehudme/solix-test"
+profile = "release"
+sha256 = "38025c311f881b65cfa70c5685c335488fac1387cf8b11102d0cd4af158ebd7e"

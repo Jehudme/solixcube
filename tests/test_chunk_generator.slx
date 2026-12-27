@@ -1,0 +1,160 @@
+package solixcube;
+
+import raylib.*;
+import solix_test.*;
+
+@TestSuite("Chunk Generator")
+@Tag("unit")
+public class ChunkGeneratorTests {
+    @BeforeAll
+    public static void setup() {
+        Logger::DEBUG_ENABLED = false;
+        BlockModelRegistry::init(true);
+    }
+
+    @Test
+    @Order(1)
+    @Tag("worldgen")
+    @DisplayName("ChunkGenerator seeds default to 1337, are deterministic, and vary by seed")
+    public static void test_seed_determinism_and_variance() {
+        Assert::eq(ChunkGenerator::DEFAULT_SEED, 1337, "DEFAULT_SEED");
+        ChunkGenerator genDefault = new ChunkGenerator();
+        ChunkGenerator genSame = new ChunkGenerator(1337L);
+        ChunkGenerator genOther = new ChunkGenerator(424242L);
+
+        Assert::eq(genDefault.seed, 1337, "default seed field");
+
+        int32 diffCount = 0;
+        int32 wz = -200;
+        while (wz <= 200) {
+            int32 wx = -200;
+            while (wx <= 200) {
+                int32 h1 = genDefault.surfaceHeightAt(wx, wz);
+                int32 h2 = genSame.surfaceHeightAt(wx, wz);
+                int32 h3 = genOther.surfaceHeightAt(wx, wz);
+                Assert::eq(h1, h2, "same seed deterministic height");
+                Assert::is_true(h1 >= 4 && h1 < CHUNK_HEIGHT - 10, "height within safe bounds");
+                Assert::is_true(h3 >= 4 && h3 < CHUNK_HEIGHT - 10, "alt seed height within bounds");
+                if (h1 != h3) {
+                    diffCount = diffCount + 1;
+                }
+                wx = wx + 50;
+            }
+            wz = wz + 50;
+        }
+        Assert::is_true(diffCount > 10, "different seeds generate different terrain");
+    }
+
+    @Test
+    @Order(2)
+    @Tag("worldgen")
+    @DisplayName("ensureTerrainGenerated populates deterministic layers, bedrock, and is idempotent")
+    public static void test_chunk_generation_layers_and_idempotency() {
+        ChunkGenerator gen = new ChunkGenerator(1337L);
+        Chunk chunkA = new Chunk(0, 0);
+        Chunk chunkB = new Chunk(0, 0);
+
+        Assert::is_false(chunkA.isTerrainGenerated(), "initially ungenerated");
+        chunkA.ensureTerrainGenerated(gen);
+        Assert::is_true(chunkA.isTerrainGenerated(), "marked generated");
+        Assert::is_true(chunkA.terrainJustGenerated.load(), "terrainJustGenerated set");
+        Assert::is_true(chunkA.activeCount > 0, "activeCount > 0");
+        Assert::is_true(chunkA.maxBy >= 56, "maxBy >= base surface height");
+        Assert::is_true(chunkA.isDirty, "chunk dirty after generate");
+
+        // Mutate a block and re-call ensureTerrainGenerated; must NOT overwrite.
+        chunkA.setBlockIdRaw(0, 100, 0, (uint8)BLOCK_TYPE::BRICK);
+        chunkA.ensureTerrainGenerated(gen);
+        Assert::eq((int32)chunkA.getBlockIdRaw(0, 100, 0), (int32)BLOCK_TYPE::BRICK, "ensureTerrainGenerated is idempotent");
+
+        // Fresh chunk with same seed must match bedrock/surface/stone layout.
+        chunkB.ensureTerrainGenerated(gen);
+        int32 bz = 0;
+        while (bz < CHUNK_DEPTH) {
+            int32 bx = 0;
+            while (bx < CHUNK_WIDTH) {
+                Assert::eq((int32)chunkB.getBlockIdRaw(bx, 0, bz), (int32)BLOCK_TYPE::GREYSTONE, "y=0 is greystone bedrock");
+                int32 wx = floorToInt(chunkB.position.x) + bx;
+                int32 wz = floorToInt(chunkB.position.z) + bz;
+                int32 surf = gen.surfaceHeightAt(wx, wz);
+                uint8 topId = chunkB.getBlockIdRaw(bx, surf, bz);
+                Assert::is_true(topId != (uint8)0, "surface block must be solid");
+                bx = bx + 1;
+            }
+            bz = bz + 1;
+        }
+    }
+
+    @Test
+    @Order(3)
+    @Tag("worldgen")
+    @DisplayName("Generator produces ores underground and multiple biomes across world space")
+    public static void test_ores_and_biomes_coverage() {
+        ChunkGenerator gen = new ChunkGenerator(1337L);
+        bool sawStone = false;
+        bool sawCoal = false;
+        bool sawIron = false;
+        bool sawRareOre = false;
+        bool sawGrass = false;
+        bool sawSand = false;
+        bool sawSnow = false;
+        bool sawTree = false;
+
+        int32 cz = -40;
+        while (cz <= 40) {
+            int32 cx = -40;
+            while (cx <= 40) {
+                Chunk chunk = new Chunk(cx, cz);
+                chunk.ensureTerrainGenerated(gen);
+                int32 bz = 0;
+                while (bz < CHUNK_DEPTH) {
+                    int32 bx = 0;
+                    while (bx < CHUNK_WIDTH) {
+                        int32 wx = floorToInt(chunk.position.x) + bx;
+                        int32 wz = floorToInt(chunk.position.z) + bz;
+                        int32 surf = gen.surfaceHeightAt(wx, wz);
+                        uint8 top = chunk.getBlockIdRaw(bx, surf, bz);
+                        if (top == (uint8)BLOCK_TYPE::GRASS) { sawGrass = true; }
+                        if (top == (uint8)BLOCK_TYPE::SAND || top == (uint8)BLOCK_TYPE::RED_SAND) { sawSand = true; }
+                        if (top == (uint8)BLOCK_TYPE::SNOW || top == (uint8)BLOCK_TYPE::SNOW_DIRT) { sawSnow = true; }
+                        uint8 above = chunk.getBlockIdRaw(bx, surf + 1, bz);
+                        if (above == (uint8)BLOCK_TYPE::LOG || above == (uint8)BLOCK_TYPE::BIRCH_LOG) { sawTree = true; }
+
+                        int32 by = 2;
+                        while (by < 24) {
+                            uint8 ore = chunk.getBlockIdRaw(bx, by, bz);
+                            if (ore == (uint8)BLOCK_TYPE::STONE) { sawStone = true; }
+                            if (ore == (uint8)BLOCK_TYPE::COAL_ORE) { sawCoal = true; }
+                            if (ore == (uint8)BLOCK_TYPE::IRON_ORE) { sawIron = true; }
+                            if (ore == (uint8)BLOCK_TYPE::DIAMOND_ORE
+                                || ore == (uint8)BLOCK_TYPE::RUBY_ORE
+                                || ore == (uint8)BLOCK_TYPE::EMERALD_ORE) {
+                                sawRareOre = true;
+                            }
+                            by = by + 4;
+                        }
+                        bx = bx + 2;
+                    }
+                    bz = bz + 2;
+                }
+                if (sawStone && sawCoal && sawIron && sawRareOre && sawGrass && sawSand && sawSnow && sawTree) {
+                    break;
+                }
+                cx = cx + 8;
+            }
+            if (sawStone && sawCoal && sawIron && sawRareOre && sawGrass && sawSand && sawSnow && sawTree) {
+                break;
+            }
+            cz = cz + 8;
+        }
+
+        Assert::is_true(sawStone, "generated stone layer");
+        Assert::is_true(sawCoal, "generated coal ore");
+        Assert::is_true(sawIron, "generated iron ore");
+        Assert::is_true(sawRareOre, "generated rare ore (diamond/ruby/emerald)");
+        Assert::is_true(sawGrass, "generated grass plains biome");
+        Assert::is_true(sawSand, "generated desert sand biome");
+        Assert::is_true(sawSnow, "generated snow biome");
+        Assert::is_true(sawTree, "generated trees");
+    }
+}

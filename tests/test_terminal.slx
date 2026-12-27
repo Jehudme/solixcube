@@ -1,0 +1,170 @@
+package solixcube;
+
+import raylib.*;
+import solix.collections.List;
+import solix.core.Exception;
+import solix.core.String;
+import solix.io.Directory;
+import solix.io.Path;
+import solix_cli.*;
+import solix_test.*;
+
+@TestSuite("TerminalOverlay & solix_cli Commands")
+@Tag("unit")
+public class TerminalTests {
+    private static string TEST_DIR = "./worlds/test_solixcube_terminal";
+
+    private static void removeDirSafe(string path) {
+        try {
+            if (Directory::exists(path)) {
+                Directory::delete_with_recursive(new String(path), true);
+            }
+        } catch (Exception ex) {
+        }
+    }
+
+    @BeforeAll
+    public static void setup() {
+        Logger::DEBUG_ENABLED = false;
+        BlockModelRegistry::init(true);
+    }
+
+    @AfterAll
+    public static void teardown() {
+        TerminalTests::removeDirSafe(TerminalTests::TEST_DIR);
+    }
+
+    @Test
+    @Order(1)
+    @Tag("terminal")
+    @DisplayName("TerminalOverlay open/close state and message buffer splitting/ring cap")
+    public static void test_terminal_open_close_and_messages() {
+        TerminalOverlay term = new TerminalOverlay();
+        Assert::is_false(term.isOpen(), "starts closed");
+        term.openTerminal("/");
+        Assert::is_true(term.isOpen(), "openTerminal opens");
+        term.closeTerminal();
+        Assert::is_false(term.isOpen(), "closeTerminal closes");
+
+        term.addMessage(null, Color::RAYWHITE);
+        term.addMessage("line1\nline2\nline3", Color::GREEN);
+        term.addChat("Alice", "hello");
+        term.addChat("", "anon");
+        term.addSystem("sys info", false);
+        term.addSystem("sys err", true);
+        term.clearMessages();
+
+        // Fill past MAX_MESSAGES (80) to ensure ring cap never throws.
+        int32 idx = 0;
+        while (idx < 100) {
+            term.addMessage("msg " + idx, Color::RAYWHITE);
+            idx = idx + 1;
+        }
+        term.clearMessages();
+        term.update(null);
+        term.render(null);
+    }
+
+    @Test
+    @Order(2)
+    @Tag("terminal")
+    @DisplayName("solix_cli command tree supports help, aliases, validation, and tab completion")
+    public static void test_command_app_tree_validation_and_completion() {
+        CommandApp cli = TerminalOverlay::buildCommandApp();
+        Assert::is_true(cli != null, "buildCommandApp returns app");
+
+        CliResult helpRes = cli.dispatch("/help");
+        Assert::is_true(helpRes.ok && helpRes.help_shown, "/help displays usage");
+        Assert::is_true(new String(helpRes.output).contains("anchor"), "help lists anchor");
+        Assert::is_true(new String(helpRes.output).contains("spawn"), "help lists spawn");
+        Assert::is_true(new String(helpRes.output).contains("tp"), "help lists tp");
+        Assert::is_true(new String(helpRes.output).contains("fly"), "help lists fly");
+        Assert::is_true(new String(helpRes.output).contains("reload"), "help lists reload");
+
+        // Tab completion for top-level and subcommands.
+        string[] ancComp = cli.complete("/an");
+        Assert::is_true(ancComp.length >= 1, "/an completes");
+        string[] createComp = cli.complete("/anchor cr");
+        Assert::is_true(createComp.length >= 1, "/anchor cr completes");
+
+        // Missing subcommand / unknown command / range validation errors.
+        CliResult noSub = cli.dispatch("/anchor");
+        Assert::is_false(noSub.ok, "/anchor requires subcommand");
+
+        CliResult unknown = cli.dispatch("/doesnotexist");
+        Assert::is_false(unknown.ok, "unknown command fails");
+
+        CliResult lowRadius = cli.dispatch("/anchor create 0 0 0 4");
+        Assert::is_false(lowRadius.ok, "radius below 16 rejected");
+
+        CliResult highRadius = cli.dispatch("/anchor create 0 0 0 5000");
+        Assert::is_false(highRadius.ok, "radius above 1024 rejected");
+
+        CliResult badView = cli.dispatch("/view 9999");
+        Assert::is_false(badView.ok, "/view out of range rejected");
+
+        CliResult badFly = cli.dispatch("/fly turbo");
+        Assert::is_false(badFly.ok, "/fly invalid choice rejected");
+
+        CliResult missingTp = cli.dispatch("/tp 1 2");
+        Assert::is_false(missingTp.ok, "/tp missing z rejected");
+    }
+
+    @Test
+    @Order(3)
+    @Tag("terminal")
+    @DisplayName("Offline submitPrompt handles chat, /fly, /reload, /clear, and network commands safely")
+    public static void test_terminal_offline_commands_and_history() {
+        TerminalOverlay term = new TerminalOverlay();
+
+        // Blank/whitespace prompts ignored.
+        term.submitPrompt(null, null);
+        term.submitPrompt("   ", null);
+
+        // Plain text and server commands offline must not crash.
+        term.submitPrompt("hello offline", null);
+        term.submitPrompt("/anchor list", null);
+        term.submitPrompt("/anchor create 1 2 3 64", null);
+        term.submitPrompt("/anchor remove 5", null);
+        term.submitPrompt("/anchor move 5 1 2 3", null);
+        term.submitPrompt("/anchor radius 5 64", null);
+        term.submitPrompt("/spawn 1 2 3", null);
+        term.submitPrompt("/tp 1 2 3", null);
+        term.submitPrompt("/view 64", null);
+        term.submitPrompt("/info", null);
+        term.submitPrompt("/players", null);
+        term.submitPrompt("/ping", null);
+        term.submitPrompt("/fly", null);
+        term.submitPrompt("/reload", null);
+
+        // /fly with real MyPlayer (on, off, toggle).
+        MyPlayer player = new MyPlayer(1L, 1L, new Vector3(0.0f, 10.0f, 0.0f), null, null);
+        term.submitPrompt("/fly on", null, player);
+        Assert::is_true(player.flyMode, "/fly on enables flyMode");
+        term.submitPrompt("/fly off", null, player);
+        Assert::is_false(player.flyMode, "/fly off disables flyMode");
+        term.submitPrompt("/fly", null, player);
+        Assert::is_true(player.flyMode, "/fly toggle enables flyMode");
+        term.submitPrompt("/fly toggle", null, player);
+        Assert::is_false(player.flyMode, "/fly toggle disables flyMode");
+
+        // /reload with active world reloads loaded chunks.
+        World world = new World(1337L, new Path(TerminalTests::TEST_DIR), true);
+        player.attachWorld(world);
+        term.submitPrompt("/reload", null, player);
+        term.submitPrompt("/rl", null, player);
+        player.detachWorld();
+        world.shutdown();
+
+        // /clear resets message log safely.
+        term.submitPrompt("/clear", null);
+
+        // Exceed MAX_HISTORY (32) including duplicate consecutive entries.
+        int32 idx = 0;
+        while (idx < 40) {
+            term.submitPrompt("/clear", null);
+            term.submitPrompt("hist-" + idx, null);
+            idx = idx + 1;
+        }
+    }
+}

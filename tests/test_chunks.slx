@@ -1,0 +1,293 @@
+package solixcube;
+
+import raylib.*;
+import solix_test.*;
+
+@TestSuite("Chunk Storage, Deltas & Meshing")
+@Tag("unit")
+public class ChunksTests {
+    @BeforeAll
+    public static void setup() {
+        Logger::DEBUG_ENABLED = false;
+        BlockModelRegistry::init(true);
+    }
+
+    @Test
+    @Order(1)
+    @Tag("chunks")
+    @DisplayName("Chunk coordinate origins, centers, keys, and toLocal/toWorld round-trip")
+    public static void test_chunk_coordinates_and_transforms() {
+        Chunk c00 = new Chunk(0, 0);
+        Assert::eq(c00.cx, 0, "cx=0");
+        Assert::eq(c00.cz, 0, "cz=0");
+        Assert::eq(c00.key(), packChunkKey(0, 0), "key matches");
+        Assert::approx_eq((float64)c00.position.x, -8.0, 0.001, "origin x");
+        Assert::approx_eq((float64)c00.position.y, -64.0, 0.001, "origin y");
+        Assert::approx_eq((float64)c00.position.z, -8.0, 0.001, "origin z");
+        Assert::approx_eq((float64)c00.center().x, 0.0, 0.001, "center x");
+        Assert::approx_eq((float64)c00.center().y, 0.0, 0.001, "center y");
+        Assert::approx_eq((float64)c00.center().z, 0.0, 0.001, "center z");
+
+        Chunk cNeg = new Chunk(-3, 5);
+        Vector3 worldPt = cNeg.toWorld(4, 70, 9);
+        Vector3 localBack = cNeg.toLocal(worldPt);
+        Assert::approx_eq((float64)localBack.x, 4.0, 0.001, "round-trip local x");
+        Assert::approx_eq((float64)localBack.y, 70.0, 0.001, "round-trip local y");
+        Assert::approx_eq((float64)localBack.z, 9.0, 0.001, "round-trip local z");
+    }
+
+    @Test
+    @Order(2)
+    @Tag("chunks")
+    @DisplayName("Raw block storage allocates lazily, tracks activeCount/maxBy, and ignores out-of-bounds")
+    public static void test_raw_block_storage_and_stats() {
+        Chunk chunk = new Chunk(1, 2);
+        Assert::is_true(chunk.blockTypes == null, "lazy null storage");
+        Assert::eq((int32)chunk.getBlockIdRaw(0, 0, 0), 0, "null storage reads air");
+
+        // Writing air to null storage does not allocate.
+        chunk.setBlockIdRaw(0, 0, 0, (uint8)0);
+        Assert::is_true(chunk.blockTypes == null, "writing air keeps storage null");
+
+        // Out-of-bounds writes ignored.
+        chunk.setBlockIdRaw(-1, 5, 5, (uint8)BLOCK_TYPE::STONE);
+        chunk.setBlockIdRaw(CHUNK_WIDTH, 5, 5, (uint8)BLOCK_TYPE::STONE);
+        chunk.setBlockIdRaw(5, -1, 5, (uint8)BLOCK_TYPE::STONE);
+        chunk.setBlockIdRaw(5, CHUNK_HEIGHT, 5, (uint8)BLOCK_TYPE::STONE);
+        chunk.setBlockIdRaw(5, 5, -1, (uint8)BLOCK_TYPE::STONE);
+        chunk.setBlockIdRaw(5, 5, CHUNK_DEPTH, (uint8)BLOCK_TYPE::STONE);
+        Assert::eq(chunk.activeCount, 0, "oob writes leave activeCount 0");
+        Assert::is_true(chunk.blockTypes == null, "oob writes do not allocate");
+
+        // Air -> solid increments activeCount and updates maxBy.
+        chunk.setBlockRaw(2, 10, 3, BLOCK_TYPE::DIRT);
+        Assert::eq(chunk.activeCount, 1, "activeCount=1");
+        Assert::eq(chunk.maxBy, 10, "maxBy=10");
+        Assert::eq((int32)chunk.getBlockIdRaw(2, 10, 3), (int32)BLOCK_TYPE::DIRT, "read dirt");
+
+        // Solid -> solid keeps activeCount stable.
+        chunk.setBlockRaw(2, 10, 3, BLOCK_TYPE::BRICK);
+        Assert::eq(chunk.activeCount, 1, "solid->solid keeps activeCount=1");
+        Assert::eq((int32)chunk.getBlockIdRaw(2, 10, 3), (int32)BLOCK_TYPE::BRICK, "read brick");
+
+        // Higher block raises maxBy.
+        chunk.setBlockRaw(5, 42, 7, BLOCK_TYPE::STONE);
+        Assert::eq(chunk.activeCount, 2, "activeCount=2");
+        Assert::eq(chunk.maxBy, 42, "maxBy=42");
+
+        // Solid -> air decrements activeCount.
+        chunk.setBlockRaw(2, 10, 3, BLOCK_TYPE::AIR);
+        Assert::eq(chunk.activeCount, 1, "solid->air decrements activeCount");
+        Assert::eq((int32)chunk.getBlockIdRaw(2, 10, 3), 0, "read air");
+
+        // Out-of-bounds read returns 0.
+        Assert::eq((int32)chunk.getBlockIdRaw(-1, 0, 0), 0, "oob read x<0");
+        Assert::eq((int32)chunk.getBlockIdRaw(0, CHUNK_HEIGHT, 0), 0, "oob read y>=H");
+
+        // markDirty bumps version.
+        int32 verBefore = chunk.version.load();
+        chunk.isDirty = false;
+        chunk.markDirty();
+        Assert::is_true(chunk.isDirty, "markDirty sets isDirty");
+        Assert::eq(chunk.version.load(), verBefore + 1, "markDirty increments version");
+    }
+
+    @Test
+    @Order(3)
+    @Tag("chunks")
+    @DisplayName("High-level setBlockAt and getBlockAt convert coordinates and handle null/air")
+    public static void test_high_level_block_access() {
+        ChunkGenerator gen = new ChunkGenerator(1337L);
+        Chunk chunk = new Chunk(0, 0);
+        Vector3 highAir = new Vector3(0.0f, 50.0f, 0.0f);
+
+        Assert::is_true(chunk.getBlockAt(highAir, gen) == null, "sky position is null/air");
+        Block brick = BlockFactory::create(BLOCK_TYPE::BRICK, highAir);
+        chunk.setBlockAt(highAir, brick, gen);
+        Block got = chunk.getBlockAt(highAir, gen);
+        Assert::is_true(got != null, "placed block retrieved");
+        Assert::eq((int32)got.getType(), (int32)BLOCK_TYPE::BRICK, "retrieved block is BRICK");
+
+        // Setting null replaces with air.
+        chunk.setBlockAt(highAir, null, gen);
+        Assert::is_true(chunk.getBlockAt(highAir, gen) == null, "null block clears to air");
+
+        // Out-of-bounds world pos returns null.
+        Assert::is_true(chunk.getBlockAt(new Vector3(500.0f, 0.0f, 500.0f), gen) == null, "oob world pos returns null");
+    }
+
+    @Test
+    @Order(4)
+    @Tag("chunks")
+    @DisplayName("Chunk delta binary format round-trips empty, single, multi, and negative chunk edits")
+    public static void test_chunk_delta_serialize_deserialize() {
+        ChunkGenerator gen = new ChunkGenerator(1337L);
+        Chunk chunk = new Chunk(-5, 4);
+        Assert::is_false(chunk.hasModifiedBlocks(), "no modifications initially");
+        Assert::eq(chunk.modifiedBlockCount(), 0, "count 0");
+
+        int8[] empty = chunk.serialize();
+        Assert::eq(empty.length, 12, "empty delta is 12 bytes");
+        Assert::eq(PacketWire::readInt32BE(empty, 0), -5, "header cx=-5");
+        Assert::eq(PacketWire::readInt32BE(empty, 4), 4, "header cz=4");
+        Assert::eq(PacketWire::readInt32BE(empty, 8), 0, "header count=0");
+
+        // Out-of-bounds delta ignored.
+        chunk.recordBlockDelta(-1, 5, 5, (uint8)BLOCK_TYPE::BRICK);
+        Assert::eq(chunk.modifiedBlockCount(), 0, "oob delta ignored");
+
+        // Single delta = 12 + 5 = 17 bytes.
+        chunk.setBlockIdRaw(2, 84, 4, (uint8)BLOCK_TYPE::BRICK);
+        chunk.recordBlockDelta(2, 84, 4, (uint8)BLOCK_TYPE::BRICK);
+        Assert::is_true(chunk.hasModifiedBlocks(), "hasModifiedBlocks true");
+        Assert::eq(chunk.modifiedBlockCount(), 1, "1 modified block");
+        Assert::is_true(chunk.deltaDirty, "deltaDirty true");
+        int8[] oneDelta = chunk.serialize();
+        Assert::eq(oneDelta.length, 17, "single delta is 17 bytes");
+
+        // Overwrite same voxel keeps count=1, add second block (air) raises count=2.
+        chunk.setBlockIdRaw(2, 84, 4, (uint8)BLOCK_TYPE::GLASS);
+        chunk.recordBlockDelta(2, 84, 4, (uint8)BLOCK_TYPE::GLASS);
+        chunk.setBlockIdRaw(3, 50, 5, (uint8)0);
+        chunk.recordBlockDelta(3, 50, 5, (uint8)0);
+        Assert::eq(chunk.modifiedBlockCount(), 2, "2 distinct modified blocks");
+        int8[] twoDelta = chunk.serialize();
+        Assert::eq(twoDelta.length, 22, "two-block delta is 22 bytes");
+
+        Chunk restored = new Chunk(-5, 4);
+        int32 applied = restored.deserialize(twoDelta, gen);
+        Assert::eq(applied, 2, "applied 2 delta blocks");
+        Assert::eq((int32)restored.getBlockIdRaw(2, 84, 4), (int32)BLOCK_TYPE::GLASS, "restored overwritten GLASS");
+        Assert::eq((int32)restored.getBlockIdRaw(3, 50, 5), 0, "restored broken AIR block");
+        Assert::eq(restored.modifiedBlockCount(), 2, "restored delta map retains 2 entries");
+
+        // Negative / malformed inputs must fail safely and apply 0 blocks.
+        Assert::eq(restored.deserialize(null, gen), 0, "null delta");
+        Assert::eq(restored.deserialize(new int8[4], gen), 0, "short delta");
+        Chunk wrongChunk = new Chunk(99, 99);
+        Assert::eq(wrongChunk.deserialize(twoDelta, gen), 0, "mismatched chunk coords rejected");
+
+        int8[] truncated = new int8[14];
+        PacketWire::writeInt32BE(truncated, 0, -5);
+        PacketWire::writeInt32BE(truncated, 4, 4);
+        PacketWire::writeInt32BE(truncated, 8, 1);
+        Assert::eq(restored.deserialize(truncated, gen), 0, "truncated delta rejected");
+
+        int8[] negCount = new int8[12];
+        PacketWire::writeInt32BE(negCount, 0, -5);
+        PacketWire::writeInt32BE(negCount, 4, 4);
+        PacketWire::writeInt32BE(negCount, 8, -3);
+        Assert::eq(restored.deserialize(negCount, gen), 0, "negative count rejected");
+    }
+
+    @Test
+    @Order(5)
+    @Tag("meshing")
+    @DisplayName("CPU meshing handles empty, culling rules (opaque/transparent), and neighbor borders")
+    public static void test_cpu_meshing_and_culling() {
+        ChunkGenerator gen = new ChunkGenerator(1337L);
+        ChunkScratchBuffers scratch = new ChunkScratchBuffers();
+
+        // Empty chunk -> 0 quads.
+        Chunk empty = new Chunk(0, 0);
+        PreparedChunkMesh emptyMesh = empty.buildPreparedMesh(null, null, null, null, gen, 1, scratch);
+        Assert::eq(emptyMesh.quadCount, 0, "empty chunk has 0 quads");
+        Assert::is_true(emptyMesh.verts == null, "empty chunk verts null");
+
+        // Single solid voxel in interior -> exactly 6 visible faces.
+        Chunk single = new Chunk(0, 0);
+        single.setBlockRaw(5, 50, 5, BLOCK_TYPE::STONE);
+        PreparedChunkMesh singleMesh = single.buildPreparedMesh(null, null, null, null, gen, 2, scratch);
+        Assert::eq(singleMesh.quadCount, 6, "single voxel emits 6 quads");
+        Assert::eq(singleMesh.version, 2, "taskVersion preserved");
+        Assert::eq(single.builtNeighborMask, 0, "no neighbors -> mask 0");
+
+        // Two adjacent opaque voxels -> 10 quads (2 shared faces culled).
+        Chunk twoOpaque = new Chunk(0, 0);
+        twoOpaque.setBlockRaw(5, 50, 5, BLOCK_TYPE::STONE);
+        twoOpaque.setBlockRaw(6, 50, 5, BLOCK_TYPE::DIRT);
+        Assert::eq(twoOpaque.buildPreparedMesh(null, null, null, null, gen, 1, scratch).quadCount, 10, "two opaque cull shared faces");
+
+        // Two adjacent identical transparent voxels -> 10 quads (shared glass face culled).
+        Chunk twoGlass = new Chunk(0, 0);
+        twoGlass.setBlockRaw(5, 50, 5, BLOCK_TYPE::GLASS);
+        twoGlass.setBlockRaw(6, 50, 5, BLOCK_TYPE::GLASS);
+        Assert::eq(twoGlass.buildPreparedMesh(null, null, null, null, gen, 1, scratch).quadCount, 10, "same transparent culls shared face");
+
+        // Opaque adjacent to transparent -> 11 quads (opaque shows face into glass, glass hides face into opaque).
+        Chunk stoneGlass = new Chunk(0, 0);
+        stoneGlass.setBlockRaw(5, 50, 5, BLOCK_TYPE::STONE);
+        stoneGlass.setBlockRaw(6, 50, 5, BLOCK_TYPE::GLASS);
+        Assert::eq(stoneGlass.buildPreparedMesh(null, null, null, null, gen, 1, scratch).quadCount, 11, "opaque next to transparent emits 11");
+
+        // Two different transparent voxels -> 12 quads (both faces visible).
+        Chunk glassIce = new Chunk(0, 0);
+        glassIce.setBlockRaw(5, 50, 5, BLOCK_TYPE::GLASS);
+        glassIce.setBlockRaw(6, 50, 5, BLOCK_TYPE::ICE);
+        Assert::eq(glassIce.buildPreparedMesh(null, null, null, null, gen, 1, scratch).quadCount, 12, "distinct transparent emit 12");
+
+        // Neighbor border culling sets mask bits 1|2|4|8 = 15 and culls edge face.
+        Chunk edge = new Chunk(0, 0);
+        edge.setBlockRaw(0, 80, 5, BLOCK_TYPE::STONE);
+        Chunk left = new Chunk(-1, 0);
+        left.setBlockRaw(CHUNK_WIDTH - 1, 80, 5, BLOCK_TYPE::STONE);
+        Chunk right = new Chunk(1, 0);
+        Chunk back = new Chunk(0, -1);
+        Chunk front = new Chunk(0, 1);
+
+        PreparedChunkMesh withoutLeft = edge.buildPreparedMesh(null, null, null, null, gen, 1, scratch);
+        PreparedChunkMesh withAll = edge.buildPreparedMesh(
+            left.ensureStorage(),
+            right.ensureStorage(),
+            back.ensureStorage(),
+            front.ensureStorage(),
+            gen,
+            1,
+            scratch
+        );
+        Assert::eq(withoutLeft.quadCount, 6, "edge stone without neighbor has 6 quads");
+        Assert::eq(withAll.quadCount, 5, "edge stone with solid left neighbor culls left face");
+        Assert::eq(edge.builtNeighborMask, 15, "all 4 neighbor bits set (1|2|4|8=15)");
+
+        // Applying prepared mesh in headless mode (chunkMaterial == null) records faceCount and clears isDirty.
+        edge.applyPreparedMesh(withAll);
+        Assert::eq(edge.faceCount, 5, "applyPreparedMesh stores faceCount");
+        Assert::is_false(edge.isDirty, "applyPreparedMesh clears isDirty");
+    }
+
+    @Test
+    @Order(6)
+    @Tag("chunks")
+    @DisplayName("Chunk entity list deduplicates, removes middle/last/missing, and clears cleanly")
+    public static void test_chunk_entity_management() {
+        Chunk chunk = new Chunk(0, 0);
+        Player p1 = new Player(1L, 1L, new Vector3(0.0f, 10.0f, 0.0f), true);
+        Player p2 = new Player(2L, 1L, new Vector3(1.0f, 10.0f, 0.0f), true);
+        Player p3 = new Player(3L, 1L, new Vector3(2.0f, 10.0f, 0.0f), true);
+
+        chunk.addEntity(null);
+        Assert::eq(chunk.entityCount(), 0, "null entity ignored");
+
+        chunk.addEntity(p1);
+        chunk.addEntity(p1);
+        Assert::eq(chunk.entityCount(), 1, "duplicate addEntity does not duplicate");
+        Assert::is_true(chunk.hasEntity(1L), "hasEntity(1)");
+
+        chunk.addEntity(p2);
+        chunk.addEntity(p3);
+        Assert::eq(chunk.entityCount(), 3, "3 entities");
+
+        // Remove middle (triggers swap-with-last).
+        chunk.removeEntity(2L);
+        Assert::eq(chunk.entityCount(), 2, "2 after middle remove");
+        Assert::is_false(chunk.hasEntity(2L), "entity 2 removed");
+        Assert::is_true(chunk.hasEntity(1L) && chunk.hasEntity(3L), "entities 1 and 3 remain");
+
+        // Remove missing is safe no-op.
+        chunk.removeEntity(999L);
+        Assert::eq(chunk.entityCount(), 2, "missing remove no-op");
+
+        chunk.clearEntities();
+        Assert::eq(chunk.entityCount(), 0, "clearEntities empties chunk");
+    }
+}

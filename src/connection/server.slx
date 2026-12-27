@@ -1109,12 +1109,10 @@ public class Server {
     public void disconnectClient(int64 clientId) {
         ClientHandle handle = this.getClient(clientId);
         if (handle != null) {
+            // Mark disconnected and close socket; the server loop safely joins the reader,
+            // despawns the player, and removes the entry from this.clients without racing.
             handle.disconnect();
-            handle.joinReader();
-            this.despawnClientPlayer(handle);
-            this.clients.remove(clientId);
         }
-        this.clientCount.store(this.clients.size());
     }
 
     private void cleanup() {

@@ -1,0 +1,268 @@
+package solixcube;
+
+import raylib.*;
+import solix.core.Exception;
+import solix.core.String;
+import solix.io.Directory;
+import solix.io.Path;
+import solix_test.*;
+
+@TestSuite("Entities, Player & MyPlayer")
+@Tag("unit")
+public class EntitiesTests {
+    private static string TEST_DIR = "./worlds/test_solixcube_entities";
+
+    private static void removeDirSafe(string path) {
+        try {
+            if (Directory::exists(path)) {
+                Directory::delete_with_recursive(new String(path), true);
+            }
+        } catch (Exception ex) {
+        }
+    }
+
+    @BeforeAll
+    public static void setup() {
+        Logger::DEBUG_ENABLED = false;
+        BlockModelRegistry::init(true);
+    }
+
+    @AfterAll
+    public static void teardown() {
+        EntitiesTests::removeDirSafe(EntitiesTests::TEST_DIR);
+    }
+
+    @Test
+    @Order(1)
+    @Tag("entities")
+    @DisplayName("EntityBytes converts EntityType, fixed-point floats, and Vector3 accurately")
+    public static void test_entity_bytes_codec() {
+        Assert::eq(EntityBytes::entityTypeToInt(EntityType::PLAYER), 1, "PLAYER -> 1");
+        Assert::eq((int32)EntityBytes::entityTypeFromInt(1), (int32)EntityType::PLAYER, "1 -> PLAYER");
+        Assert::eq((int32)EntityBytes::entityTypeFromInt(999), (int32)EntityType::PLAYER, "unknown -> PLAYER fallback");
+
+        int8[] buf = new int8[32];
+        EntityBytes::writeFixed32(buf, 0, 0.0f);
+        EntityBytes::writeFixed32(buf, 8, -123.456f);
+        EntityBytes::writeFixed32(buf, 16, 9876.543f);
+        Assert::approx_eq((float64)EntityBytes::readFixed32(buf, 0), 0.0, 0.002, "fixed 0");
+        Assert::approx_eq((float64)EntityBytes::readFixed32(buf, 8), -123.456, 0.002, "fixed negative");
+        Assert::approx_eq((float64)EntityBytes::readFixed32(buf, 16), 9876.543, 0.01, "fixed large positive");
+
+        int8[] vecBuf = new int8[24];
+        EntityBytes::writeVec3(vecBuf, 0, new Vector3(-12.5f, 64.25f, 300.125f));
+        Vector3 back = EntityBytes::readVec3(vecBuf, 0);
+        Assert::approx_eq((float64)back.x, -12.5, 0.002, "vec3.x");
+        Assert::approx_eq((float64)back.y, 64.25, 0.002, "vec3.y");
+        Assert::approx_eq((float64)back.z, 300.125, 0.002, "vec3.z");
+
+        Entity created = Entity::createByType(EntityType::PLAYER, 77L, 9L, true);
+        Assert::is_true(created != null, "createByType created entity");
+        Assert::eq(created.uuid, (int64)77L, "created uuid");
+        Assert::eq(created.ownerClientId, (int64)9L, "created ownerClientId");
+        Assert::eq((int32)created.getEntityType(), (int32)EntityType::PLAYER, "created EntityType");
+    }
+
+    @Test
+    @Order(2)
+    @Tag("entities")
+    @DisplayName("Player serialization encodes 41 bytes with all crouch/sprint flag combinations")
+    public static void test_player_serialization_and_flags() {
+        Player src = new Player(42L, 1L, new Vector3(12.5f, 34.75f, -56.25f), true);
+        src.yaw = 1.234f;
+        src.pitch = -0.456f;
+
+        bool[] crouchVals = [false, true, false, true];
+        bool[] sprintVals = [false, false, true, true];
+        int32 idx = 0;
+        while (idx < 4) {
+            src.isCrouching = crouchVals[idx];
+            src.isSprinting = sprintVals[idx];
+            int8[] bytes = src.serialize();
+            Assert::eq(bytes.length, 41, "Player payload is 41 bytes");
+
+            Player dst = new Player(42L, 1L, new Vector3(0.0f, 0.0f, 0.0f), true);
+            dst.deserialize(bytes);
+            Assert::approx_eq((float64)dst.position.x, 12.5, 0.005, "x case " + idx);
+            Assert::approx_eq((float64)dst.position.y, 34.75, 0.005, "y case " + idx);
+            Assert::approx_eq((float64)dst.position.z, -56.25, 0.005, "z case " + idx);
+            Assert::approx_eq((float64)dst.yaw, 1.234, 0.005, "yaw case " + idx);
+            Assert::approx_eq((float64)dst.pitch, -0.456, 0.005, "pitch case " + idx);
+            Assert::eq(dst.isCrouching, crouchVals[idx], "isCrouching case " + idx);
+            Assert::eq(dst.isSprinting, sprintVals[idx], "isSprinting case " + idx);
+            idx = idx + 1;
+        }
+
+        // Base 40-byte backward compatibility deserialize.
+        int8[] baseOnly = new int8[40];
+        EntityBytes::writeVec3(baseOnly, 0, new Vector3(5.0f, 6.0f, 7.0f));
+        EntityBytes::writeFixed32(baseOnly, 24, 0.5f);
+        EntityBytes::writeFixed32(baseOnly, 32, 0.25f);
+        Player compat = new Player(1L, 1L, new Vector3(0.0f, 0.0f, 0.0f), true);
+        compat.deserialize(baseOnly);
+        Assert::approx_eq((float64)compat.position.x, 5.0, 0.005, "40B compat x");
+        Assert::approx_eq((float64)compat.position.y, 6.0, 0.005, "40B compat y");
+        Assert::approx_eq((float64)compat.position.z, 7.0, 0.005, "40B compat z");
+
+        // Null and short buffers ignored safely.
+        compat.deserialize(null);
+        compat.deserialize(new int8[10]);
+        Assert::approx_eq((float64)compat.position.x, 5.0, 0.005, "short deserialize ignored");
+    }
+
+    @Test
+    @Order(3)
+    @Tag("entities")
+    @DisplayName("Player lookDirection, currentEyeHeight, and null-position defaults")
+    public static void test_player_look_direction_and_eye_height() {
+        Player p = new Player(1L, 1L, null, true);
+        Assert::approx_eq((float64)p.position.x, 0.0, 0.001, "null pos defaults x=0");
+        Assert::is_true(p.camera == null, "headless player has no camera");
+
+        // yaw=0, pitch=0 -> +Z
+        p.yaw = 0.0f;
+        p.pitch = 0.0f;
+        Vector3 fwd = p.lookDirection();
+        Assert::approx_eq((float64)fwd.x, 0.0, 0.001, "fwd x");
+        Assert::approx_eq((float64)fwd.y, 0.0, 0.001, "fwd y");
+        Assert::approx_eq((float64)fwd.z, 1.0, 0.001, "fwd z");
+
+        // yaw=PI/2, pitch=0 -> +X
+        p.yaw = 1.5707963f;
+        p.pitch = 0.0f;
+        Vector3 right = p.lookDirection();
+        Assert::approx_eq((float64)right.x, 1.0, 0.001, "right x");
+        Assert::approx_eq((float64)right.z, 0.0, 0.001, "right z");
+
+        // pitch=+PI/2 -> +Y
+        p.pitch = 1.5707963f;
+        Vector3 up = p.lookDirection();
+        Assert::approx_eq((float64)up.y, 1.0, 0.001, "up y");
+
+        // Eye height interpolation
+        p.crouchBlend = 0.0f;
+        Assert::approx_eq((float64)p.currentEyeHeight(), (float64)Player::EYE_HEIGHT, 0.001, "standing eye height");
+        p.crouchBlend = 1.0f;
+        Assert::approx_eq((float64)p.currentEyeHeight(), (float64)Player::CROUCH_EYE_HEIGHT, 0.001, "crouch eye height");
+        p.crouchBlend = 0.5f;
+        Assert::approx_eq((float64)p.currentEyeHeight(), 1.45, 0.005, "half crouch eye height");
+    }
+
+    @Test
+    @Order(4)
+    @Tag("entities")
+    @DisplayName("Player interpolation snaps on first snapshot, lerps thereafter, and wraps yaw shortest arc")
+    public static void test_player_sync_interpolation_and_animation() {
+        Player remote = new Player(10L, 2L, new Vector3(0.0f, 0.0f, 0.0f), true);
+        Assert::is_false(remote.hasTarget, "initially no target");
+
+        // Null/short snapshots ignored.
+        remote.applySyncSnapshot(null);
+        remote.applySyncSnapshot(new int8[12]);
+        Assert::is_false(remote.hasTarget, "bad snapshot ignored");
+
+        // First valid snapshot snaps immediately.
+        Player sender = new Player(10L, 2L, new Vector3(10.0f, 20.0f, 30.0f), true);
+        sender.yaw = 3.0f;
+        sender.pitch = 0.1f;
+        sender.isSprinting = true;
+        remote.applySyncSnapshot(sender.serialize());
+        Assert::is_true(remote.hasTarget, "hasTarget true");
+        Assert::approx_eq((float64)remote.position.x, 10.0, 0.005, "first snapshot snapped x");
+        Assert::is_true(remote.isSprinting, "sprint flag synced");
+
+        // Second snapshot sets target across +PI/-PI boundary without instant teleport.
+        sender.position = new Vector3(20.0f, 20.0f, 30.0f);
+        sender.yaw = -3.0f;
+        sender.isCrouching = true;
+        sender.isSprinting = false;
+        remote.applySyncSnapshot(sender.serialize());
+        Assert::approx_eq((float64)remote.position.x, 10.0, 0.005, "second snapshot did not snap x");
+        Assert::approx_eq((float64)remote.targetPosition.x, 20.0, 0.005, "target x updated");
+        Assert::is_true(remote.isCrouching, "crouch flag updated");
+
+        // Step interpolation: position moves toward 20, yaw moves shortest arc past +PI (not down through 0).
+        remote.interpolateTowardTarget(0.02f);
+        Assert::is_true(remote.position.x > 10.0f && remote.position.x < 20.0f, "interpolated x partway");
+        Assert::is_true(remote.yaw > 3.0f || remote.yaw < -3.0f, "yaw wrapped across PI seam");
+
+        // Large dt clamps alpha to 1.0 (reaches exact target).
+        remote.interpolateTowardTarget(1.0f);
+        Assert::approx_eq((float64)remote.position.x, 20.0, 0.005, "alpha clamped reaches target x");
+
+        // Animation state stepping.
+        remote.isCrouching = false;
+        remote.isSprinting = true;
+        remote.crouchBlend = 0.0f;
+        remote.sprintBlend = 0.0f;
+        float32 phaseBefore = remote.animPhase;
+        remote.stepAnimation(0.0f, 5.0f);
+        Assert::approx_eq((float64)remote.animPhase, (float64)phaseBefore, 0.0001, "dt=0 no-op");
+        remote.stepAnimation(0.04f, 10.0f);
+        Assert::is_true(remote.sprintBlend > 0.0f, "sprintBlend rises");
+        Assert::is_true(remote.animBlend > 0.0f, "animBlend rises");
+        Assert::is_true(remote.animPhase != phaseBefore, "animPhase advances");
+
+        // Crouching overrides sprintBlend target.
+        remote.isCrouching = true;
+        remote.stepAnimation(0.04f, 3.0f);
+        Assert::is_true(remote.crouchBlend > 0.0f, "crouchBlend rises");
+    }
+
+    @Test
+    @Order(5)
+    @Tag("entities")
+    @DisplayName("MyPlayer attaches/detaches world, toggles flyMode, and teleports cleanly")
+    public static void test_my_player_world_fly_and_teleport() {
+        World world = new World(1337L, new Path(EntitiesTests::TEST_DIR), true);
+        ChunkManagement cm = world.getChunkManager();
+        int32 initialAnchors = cm.anchorCount();
+
+        MyPlayer mp = new MyPlayer(555L, 1L, new Vector3(0.0f, 20.0f, 0.0f), null, null);
+        Assert::is_true(mp.camera != null, "MyPlayer initializes camera");
+        Assert::is_false(mp.flyMode, "flyMode starts false");
+        Assert::eq((int32)mp.selectedBlockId, (int32)BLOCK_TYPE::DIRT, "default selected block DIRT");
+
+        mp.attachWorld(world);
+        Assert::is_true(mp.getWorld() == world, "world attached");
+        Assert::is_true(cm.getEntityByUuid(555L) == mp, "registered in world");
+        Assert::eq(cm.anchorCount(), initialAnchors + 1, "player anchor created");
+
+        mp.velY = -10.0f;
+        mp.onGround = true;
+        mp.setFlyMode(true);
+        Assert::is_true(mp.flyMode, "flyMode enabled");
+        Assert::approx_eq((float64)mp.velY, 0.0, 0.001, "velY reset on fly");
+        Assert::is_false(mp.onGround, "onGround cleared on fly");
+        mp.setFlyMode(false);
+        Assert::is_false(mp.flyMode, "flyMode disabled");
+
+        // Null teleport ignored.
+        mp.teleportTo(null, false, 0.0f, 0.0f);
+        Assert::approx_eq((float64)mp.position.x, 0.0, 0.001, "null teleport ignored");
+
+        // Teleport with orientation moves player, chunk, and resets velocity.
+        mp.velY = -5.0f;
+        mp.teleportTo(new Vector3(64.0f, 30.0f, -48.0f), true, 2.0f, -0.5f);
+        Assert::approx_eq((float64)mp.position.x, 64.0, 0.001, "tp x");
+        Assert::approx_eq((float64)mp.position.y, 30.0, 0.001, "tp y");
+        Assert::approx_eq((float64)mp.position.z, -48.0, 0.001, "tp z");
+        Assert::approx_eq((float64)mp.yaw, 2.0, 0.001, "tp yaw");
+        Assert::approx_eq((float64)mp.pitch, -0.5, 0.001, "tp pitch");
+        Assert::approx_eq((float64)mp.velY, 0.0, 0.001, "tp resets velY");
+        Assert::eq(mp.chunkX, worldToChunkX(64.0f), "tp updated chunkX");
+        Assert::eq(mp.chunkZ, worldToChunkZ(-48.0f), "tp updated chunkZ");
+
+        // Teleport without orientation preserves yaw/pitch.
+        mp.teleportTo(new Vector3(16.0f, 25.0f, 16.0f), false, 99.0f, 99.0f);
+        Assert::approx_eq((float64)mp.yaw, 2.0, 0.001, "yaw preserved");
+        Assert::approx_eq((float64)mp.pitch, -0.5, 0.001, "pitch preserved");
+
+        mp.detachWorld();
+        Assert::is_true(mp.getWorld() == null, "world detached");
+        Assert::is_true(cm.getEntityByUuid(555L) == null, "entity unregistered");
+        Assert::eq(cm.anchorCount(), initialAnchors, "player anchor removed");
+
+        world.shutdown();
+    }
+}

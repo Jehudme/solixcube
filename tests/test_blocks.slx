@@ -1,0 +1,171 @@
+package solixcube;
+
+import raylib.*;
+import solix_test.*;
+
+@TestSuite("Blocks, Models & Factory")
+@Tag("unit")
+public class BlocksTests {
+    @BeforeAll
+    public static void init_registry() {
+        Logger::DEBUG_ENABLED = false;
+        BlockModelRegistry::init(true);
+    }
+
+    @Test
+    @Order(1)
+    @Tag("blocks")
+    @DisplayName("BlockModelRegistry headless init is idempotent and registers all 27 types")
+    public static void test_registry_all_27_types() {
+        // Calling init(true) again must be safe and idempotent.
+        BlockModelRegistry::init(true);
+        Assert::is_true(BlockModelRegistry::metadataInitialized, "metadataInitialized true");
+        Assert::eq(BlockModelRegistry::models.size(), 27, "27 registered models");
+
+        string[] expectedNames = [
+            "air", "dirt", "grass", "stone", "greystone",
+            "coal_ore", "iron_ore", "diamond_ore", "emerald_ore", "ruby_ore",
+            "gravel_dirt", "gravel_stone", "sand", "red_sand", "grey_sand",
+            "snow", "snow_dirt", "ice", "wood", "red_wood",
+            "log", "birch_log", "leaves", "orange_leaves", "brick",
+            "grey_brick", "glass"
+        ];
+
+        int32 id = 0;
+        while (id < expectedNames.length) {
+            BlockModel model = BlockModelRegistry::getModelById(id);
+            Assert::is_true(model != null, "model present for id=" + id);
+            Assert::eq(model.name, expectedNames[id], "name matches for id=" + id);
+            Assert::is_true(BlockModelRegistry::modelsById[id] == model, "modelsById matches map for id=" + id);
+            Assert::eq(BlockModelRegistry::opaqueById[id], model.isOpaque(), "opaqueById matches isOpaque for id=" + id);
+            Assert::eq((int32)model.type, id, "model.type matches id=" + id);
+            id = id + 1;
+        }
+
+        Assert::is_true(BlockModelRegistry::getModelById(-1) == null, "negative id returns null");
+        Assert::is_true(BlockModelRegistry::getModelById(999) == null, "unknown id returns null");
+    }
+
+    @Test
+    @Order(2)
+    @Tag("blocks")
+    @DisplayName("BlockModel solid, transparent, and opaque flags match definitions")
+    public static void test_block_solidity_and_transparency() {
+        BlockModel air = BlockModelRegistry::getModel(BLOCK_TYPE::AIR);
+        Assert::is_false(air.isSolid, "air not solid");
+        Assert::is_true(air.isTransparent, "air transparent");
+        Assert::is_false(air.isOpaque(), "air not opaque");
+
+        int32[] transparentSolids = [
+            (int32)BLOCK_TYPE::ICE,
+            (int32)BLOCK_TYPE::LEAVES,
+            (int32)BLOCK_TYPE::ORANGE_LEAVES,
+            (int32)BLOCK_TYPE::GLASS
+        ];
+        int32 idx = 0;
+        while (idx < transparentSolids.length) {
+            BlockModel model = BlockModelRegistry::getModelById(transparentSolids[idx]);
+            Assert::is_true(model.isSolid, model.name + " is solid");
+            Assert::is_true(model.isTransparent, model.name + " is transparent");
+            Assert::is_false(model.isOpaque(), model.name + " is not opaque");
+            idx = idx + 1;
+        }
+
+        int32[] opaqueSolids = [
+            (int32)BLOCK_TYPE::DIRT, (int32)BLOCK_TYPE::GRASS, (int32)BLOCK_TYPE::STONE, (int32)BLOCK_TYPE::GREYSTONE,
+            (int32)BLOCK_TYPE::COAL_ORE, (int32)BLOCK_TYPE::IRON_ORE, (int32)BLOCK_TYPE::DIAMOND_ORE,
+            (int32)BLOCK_TYPE::EMERALD_ORE, (int32)BLOCK_TYPE::RUBY_ORE, (int32)BLOCK_TYPE::GRAVEL_DIRT,
+            (int32)BLOCK_TYPE::GRAVEL_STONE, (int32)BLOCK_TYPE::SAND, (int32)BLOCK_TYPE::RED_SAND,
+            (int32)BLOCK_TYPE::GREY_SAND, (int32)BLOCK_TYPE::SNOW, (int32)BLOCK_TYPE::SNOW_DIRT,
+            (int32)BLOCK_TYPE::WOOD, (int32)BLOCK_TYPE::RED_WOOD, (int32)BLOCK_TYPE::LOG,
+            (int32)BLOCK_TYPE::BIRCH_LOG, (int32)BLOCK_TYPE::BRICK, (int32)BLOCK_TYPE::GREY_BRICK
+        ];
+        idx = 0;
+        while (idx < opaqueSolids.length) {
+            BlockModel model = BlockModelRegistry::getModelById(opaqueSolids[idx]);
+            Assert::is_true(model.isSolid, model.name + " is solid");
+            Assert::is_false(model.isTransparent, model.name + " not transparent");
+            Assert::is_true(model.isOpaque(), model.name + " is opaque");
+            idx = idx + 1;
+        }
+    }
+
+    @Test
+    @Order(3)
+    @Tag("blocks")
+    @DisplayName("FaceUV bounds, atlas padding, and multi-face UV mapping work accurately")
+    public static void test_face_uv_and_face_names() {
+        FaceUV uv = new FaceUV(128.0f, 256.0f);
+        Assert::is_true(uv.u0 > 0.0f && uv.u0 < uv.u1 && uv.u1 < 1.0f, "u0/u1 normalized & ordered");
+        Assert::is_true(uv.v0 > 0.0f && uv.v0 < uv.v1 && uv.v1 < 1.0f, "v0/v1 normalized & ordered");
+
+        // Uniform block (stone) reuses the same UV on all 6 faces
+        BlockModel stone = BlockModelRegistry::getModel(BLOCK_TYPE::STONE);
+        FaceUV stoneTop = stone.getFaceUV(BLOCK_FACE::TOP);
+        FaceUV stoneSide = stone.getFaceUV(BLOCK_FACE::LEFT);
+        Assert::approx_eq((float64)stoneTop.u0, (float64)stoneSide.u0, 0.00001, "stone uniform u0");
+        Assert::approx_eq((float64)stoneTop.v0, (float64)stoneSide.v0, 0.00001, "stone uniform v0");
+        // NONE fallback returns index 0 (TOP)
+        FaceUV stoneNone = stone.getFaceUV(BLOCK_FACE::NONE);
+        Assert::approx_eq((float64)stoneNone.u0, (float64)stoneTop.u0, 0.00001, "NONE fallback to TOP");
+
+        // Multi-face blocks (grass, snow_dirt, log, birch_log) have distinct top/bottom/side UVs
+        BlockModel grass = BlockModelRegistry::getModel(BLOCK_TYPE::GRASS);
+        FaceUV grassTop = grass.getFaceUV(BLOCK_FACE::TOP);
+        FaceUV grassBottom = grass.getFaceUV(BLOCK_FACE::BOTTOM);
+        FaceUV grassFront = grass.getFaceUV(BLOCK_FACE::FRONT);
+        FaceUV grassBack = grass.getFaceUV(BLOCK_FACE::BACK);
+        Assert::is_true(grassTop.u0 != grassBottom.u0 || grassTop.v0 != grassBottom.v0, "grass top != bottom");
+        Assert::is_true(grassTop.u0 != grassFront.u0 || grassTop.v0 != grassFront.v0, "grass top != side");
+        Assert::approx_eq((float64)grassFront.u0, (float64)grassBack.u0, 0.00001, "grass front == back u0");
+
+        // Verify all 7 face names
+        Assert::eq(BlockModelRegistry::faceName(BLOCK_FACE::TOP), "TOP", "TOP");
+        Assert::eq(BlockModelRegistry::faceName(BLOCK_FACE::BOTTOM), "BOTTOM", "BOTTOM");
+        Assert::eq(BlockModelRegistry::faceName(BLOCK_FACE::LEFT), "LEFT", "LEFT");
+        Assert::eq(BlockModelRegistry::faceName(BLOCK_FACE::RIGHT), "RIGHT", "RIGHT");
+        Assert::eq(BlockModelRegistry::faceName(BLOCK_FACE::FRONT), "FRONT", "FRONT");
+        Assert::eq(BlockModelRegistry::faceName(BLOCK_FACE::BACK), "BACK", "BACK");
+        Assert::eq(BlockModelRegistry::faceName(BLOCK_FACE::NONE), "NONE", "NONE");
+    }
+
+    @Test
+    @Order(4)
+    @Tag("blocks")
+    @DisplayName("BlockFactory creates matching Block subclass instances for all 27 types and handles fallback")
+    public static void test_block_factory_all_types() {
+        Vector3 pos = new Vector3(4.0f, 5.0f, 6.0f);
+        int32 id = 0;
+        while (id <= (int32)BLOCK_TYPE::GLASS) {
+            Block created = BlockFactory::createById(id, pos);
+            Assert::is_true(created != null, "created block for id=" + id);
+            Assert::eq((int32)created.getType(), id, "created block type matches id=" + id);
+            Assert::is_true(created.getModel() == BlockModelRegistry::getModelById(id), "shared model instance id=" + id);
+            Assert::approx_eq((float64)created.position.x, 4.0, 0.001, "position.x id=" + id);
+            Assert::approx_eq((float64)created.position.y, 5.0, 0.001, "position.y id=" + id);
+            Assert::approx_eq((float64)created.position.z, 6.0, 0.001, "position.z id=" + id);
+            Assert::eq(created.visibleFaces.length, 6, "6 visible faces id=" + id);
+            Assert::eq(created.isSolid(), created.getModel().isSolid, "isSolid id=" + id);
+            Assert::eq(created.isOpaque(), created.getModel().isOpaque(), "isOpaque id=" + id);
+            id = id + 1;
+        }
+
+        Block viaEnum = BlockFactory::create(BLOCK_TYPE::BRICK, pos);
+        Assert::eq((int32)viaEnum.getType(), (int32)BLOCK_TYPE::BRICK, "create(BLOCK_TYPE::BRICK)");
+
+        Block unknown = BlockFactory::createById(999, null);
+        Assert::eq((int32)unknown.getType(), (int32)BLOCK_TYPE::AIR, "unknown id defaults to AIR");
+        Assert::approx_eq((float64)unknown.position.x, 0.0, 0.001, "null pos defaults to 0");
+        Assert::is_false(unknown.isSolid(), "fallback air not solid");
+
+        // Headless render/update must be safe no-ops when chunkMaterial is null.
+        viaEnum.update(null);
+        viaEnum.render(null);
+        unknown.render(null);
+
+        BlockRaycastHitResult hitResult = new BlockRaycastHitResult(viaEnum, BLOCK_FACE::FRONT, pos, 3.5f);
+        Assert::is_true(hitResult.block == viaEnum, "hitResult.block");
+        Assert::eq((int32)hitResult.face, (int32)BLOCK_FACE::FRONT, "hitResult.face");
+        Assert::approx_eq((float64)hitResult.distance, 3.5, 0.001, "hitResult.distance");
+    }
+}

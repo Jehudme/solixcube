@@ -1,0 +1,191 @@
+package solixcube;
+
+import raylib.*;
+import solix_test.*;
+
+class DummyTestState implements State {
+    public string name;
+    public int32 pushCount;
+    public int32 popCount;
+    public int32 enterCount;
+    public int32 exitCount;
+    public bool blockUpdate;
+    public bool transparent;
+
+    public DummyTestState(string name, bool blockUpdate, bool transparent) {
+        this.name = name;
+        this.pushCount = 0;
+        this.popCount = 0;
+        this.enterCount = 0;
+        this.exitCount = 0;
+        this.blockUpdate = blockUpdate;
+        this.transparent = transparent;
+    }
+
+    public string stateName() {
+        return this.name;
+    }
+
+    public void onPush(Application app) { this.pushCount = this.pushCount + 1; }
+    public void onPop(Application app) { this.popCount = this.popCount + 1; }
+    public void onEnter(Application app) { this.enterCount = this.enterCount + 1; }
+    public void onExit(Application app) { this.exitCount = this.exitCount + 1; }
+    public bool blocksUpdate() { return this.blockUpdate; }
+    public bool isTransparent() { return this.transparent; }
+    public void update(Application app) {}
+    public void render(Application app) {}
+}
+
+@TestSuite("Common & UI Helpers")
+@Tag("unit")
+public class CommonAndUiTests {
+    @BeforeAll
+    public static void silence_debug_logs() {
+        Logger::DEBUG_ENABLED = false;
+    }
+
+    @Test
+    @Order(1)
+    @Tag("common")
+    @DisplayName("Logger toggles debug flag and emits info/debug/error safely")
+    public static void test_logger_basics() {
+        bool prev = Logger::DEBUG_ENABLED;
+        Logger::DEBUG_ENABLED = false;
+        Logger::debug("Test", "suppressed debug message");
+        Logger::DEBUG_ENABLED = true;
+        Logger::debug("Test", "enabled debug message");
+        Logger::info("Test", "info message");
+        Logger::error("Test", "error message");
+        Logger::DEBUG_ENABLED = prev;
+        Assert::eq(Logger::DEBUG_ENABLED, prev, "Logger debug flag restored");
+    }
+
+    @Test
+    @Order(2)
+    @Tag("ui")
+    @DisplayName("DebugOverlay::fmt2 formats decimals, rounding, signs, and leading zeros")
+    public static void test_debug_overlay_fmt2() {
+        Assert::eq(DebugOverlay::fmt2(0.0), "0.00", "zero");
+        Assert::eq(DebugOverlay::fmt2(1.0), "1.00", "whole positive");
+        Assert::eq(DebugOverlay::fmt2(-1.0), "-1.00", "whole negative");
+        Assert::eq(DebugOverlay::fmt2(3.05), "3.05", "leading zero fraction");
+        Assert::eq(DebugOverlay::fmt2(-3.05), "-3.05", "negative leading zero fraction");
+        Assert::eq(DebugOverlay::fmt2(12.344), "12.34", "round down");
+        Assert::eq(DebugOverlay::fmt2(12.346), "12.35", "round up");
+        Assert::eq(DebugOverlay::fmt2(12.999), "13.00", "round carry into whole");
+        Assert::eq(DebugOverlay::fmt2(-0.006), "-0.01", "tiny negative rounds to -0.01");
+        Assert::eq(DebugOverlay::fmt2(12345.67), "12345.67", "large value");
+
+        DebugOverlay overlay = new DebugOverlay();
+        Assert::is_true(overlay != null, "DebugOverlay constructed");
+        overlay.update(null);
+        overlay.render(null);
+        overlay.renderDebug(null, null, null, null, false, "127.0.0.1", 25565);
+    }
+
+    @Test
+    @Order(3)
+    @Tag("ui")
+    @DisplayName("MenuUi::centeredRect centers panels accurately across sizes")
+    public static void test_menu_ui_centered_rect() {
+        Rectangle r1 = MenuUi::centeredRect(1280.0f, 720.0f, 400.0f, 200.0f);
+        Assert::approx_eq((float64)r1.x, 440.0, 0.001, "x centered");
+        Assert::approx_eq((float64)r1.y, 260.0, 0.001, "y centered");
+        Assert::approx_eq((float64)r1.width, 400.0, 0.001, "width preserved");
+        Assert::approx_eq((float64)r1.height, 200.0, 0.001, "height preserved");
+
+        Rectangle r2 = MenuUi::centeredRect(800.0f, 600.0f, 0.0f, 0.0f);
+        Assert::approx_eq((float64)r2.x, 400.0, 0.001, "zero width x");
+        Assert::approx_eq((float64)r2.y, 300.0, 0.001, "zero height y");
+
+        Rectangle r3 = MenuUi::centeredRect(200.0f, 100.0f, 400.0f, 200.0f);
+        Assert::approx_eq((float64)r3.x, -100.0, 0.001, "oversized x negative");
+        Assert::approx_eq((float64)r3.y, -50.0, 0.001, "oversized y negative");
+    }
+
+    @Test
+    @Order(4)
+    @Tag("ui")
+    @DisplayName("MenuUi::parsePort handles defaults, bounds, whitespace, and invalid input")
+    public static void test_menu_ui_parse_port() {
+        Assert::eq(MenuUi::DEFAULT_PORT, 25565, "default port constant");
+        Assert::eq(MenuUi::parsePort(null, 25565), 25565, "null uses fallback");
+        Assert::eq(MenuUi::parsePort("", 25565), 25565, "empty uses fallback");
+        Assert::eq(MenuUi::parsePort("   \t  ", 25566), 25566, "whitespace uses fallback");
+        Assert::eq(MenuUi::parsePort("1", 25565), 1, "min valid port");
+        Assert::eq(MenuUi::parsePort("65535", 25565), 65535, "max valid port");
+        Assert::eq(MenuUi::parsePort("  25565  ", 1000), 25565, "trimmed valid port");
+        Assert::eq(MenuUi::parsePort("0", 25565), -1, "port 0 rejected");
+        Assert::eq(MenuUi::parsePort("-1", 25565), -1, "negative port rejected");
+        Assert::eq(MenuUi::parsePort("65536", 25565), -1, "port above 65535 rejected");
+        Assert::eq(MenuUi::parsePort("abc", 25565), -1, "alpha rejected");
+        Assert::eq(MenuUi::parsePort("80.5", 25565), -1, "float rejected");
+    }
+
+    @Test
+    @Order(5)
+    @Tag("ui")
+    @DisplayName("MenuUi::cleanText trims text and falls back on null/blank")
+    public static void test_menu_ui_clean_text() {
+        Assert::eq(MenuUi::cleanText(null, "fallback"), "fallback", "null fallback");
+        Assert::eq(MenuUi::cleanText("", "fallback"), "fallback", "empty fallback");
+        Assert::eq(MenuUi::cleanText("   \n ", "fallback"), "fallback", "whitespace fallback");
+        Assert::eq(MenuUi::cleanText("  127.0.0.1  ", "fallback"), "127.0.0.1", "trimmed host");
+        Assert::eq(MenuUi::cleanText("./worlds/world1", "fallback"), "./worlds/world1", "clean path");
+    }
+
+    @Test
+    @Order(6)
+    @Tag("state")
+    @DisplayName("Application queues state operations safely without opening a window")
+    public static void test_application_state_queue_and_states() {
+        Application appDefault = new Application();
+        Application appCustom = new Application(800, 600, "TestCube");
+        Assert::is_true(appDefault != null && appCustom != null, "Application constructors");
+
+        DummyTestState stateA = new DummyTestState("A", true, false);
+        appCustom.pushState(null);
+        appCustom.pushState(stateA);
+        appCustom.switchState(null);
+        appCustom.switchState(new DummyTestState("B", false, true));
+        appCustom.replaceAll(null);
+        appCustom.replaceAll(new DummyTestState("C", true, false));
+        appCustom.popState();
+        appCustom.quit();
+        Assert::eq(stateA.stateName(), "A", "DummyTestState name");
+        Assert::is_true(stateA.blocksUpdate(), "stateA blocksUpdate");
+        Assert::is_false(stateA.isTransparent(), "stateA transparent");
+
+        // Verify metadata of built-in state classes without invoking Raylib draw calls.
+        MainMenuState mainMenu = new MainMenuState();
+        HostPromptState hostPrompt = new HostPromptState();
+        JoinPromptState joinPrompt = new JoinPromptState();
+        PauseState pauseState = new PauseState();
+        GameState hostGame = new GameState(new solix::io::Path("./worlds/unused"), 25565);
+        GameState clientGame = new GameState("127.0.0.1", 25565);
+
+        Assert::eq(mainMenu.stateName(), "MainMenuState", "MainMenuState name");
+        Assert::is_true(mainMenu.blocksUpdate(), "MainMenuState blocksUpdate");
+        Assert::is_false(mainMenu.isTransparent(), "MainMenuState opaque");
+
+        Assert::eq(hostPrompt.stateName(), "HostPromptState", "HostPromptState name");
+        Assert::is_true(hostPrompt.blocksUpdate(), "HostPromptState blocksUpdate");
+        Assert::is_true(hostPrompt.isTransparent(), "HostPromptState transparent");
+
+        Assert::eq(joinPrompt.stateName(), "JoinPromptState", "JoinPromptState name");
+        Assert::is_true(joinPrompt.blocksUpdate(), "JoinPromptState blocksUpdate");
+        Assert::is_true(joinPrompt.isTransparent(), "JoinPromptState transparent");
+
+        Assert::eq(pauseState.stateName(), "PauseState", "PauseState name");
+        Assert::is_true(pauseState.blocksUpdate(), "PauseState blocksUpdate");
+        Assert::is_true(pauseState.isTransparent(), "PauseState transparent");
+
+        Assert::eq(hostGame.stateName(), "GameState", "host GameState name");
+        Assert::is_true(hostGame.hostMode(), "host GameState hostMode true");
+        Assert::is_true(hostGame.blocksUpdate(), "GameState blocksUpdate");
+        Assert::is_false(hostGame.isTransparent(), "GameState opaque");
+
+        Assert::eq(clientGame.stateName(), "GameState", "client GameState name");
+        Assert::is_false(clientGame.hostMode(), "client GameState hostMode false");
+    }
+}

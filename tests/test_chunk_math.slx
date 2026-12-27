@@ -1,0 +1,106 @@
+package solixcube;
+
+import raylib.*;
+import solix_test.*;
+
+@TestSuite("World Math & Coordinates")
+@Tag("unit")
+public class ChunkMathTests {
+    @Test
+    @Order(1)
+    @Tag("math")
+    @DisplayName("floorToInt handles positive, zero, exact negative, and fractional negative values")
+    public static void test_floor_to_int() {
+        Assert::eq(floorToInt(0.0f), 0, "zero");
+        Assert::eq(floorToInt(0.1f), 0, "small positive");
+        Assert::eq(floorToInt(0.999f), 0, "near 1");
+        Assert::eq(floorToInt(1.0f), 1, "exact 1");
+        Assert::eq(floorToInt(15.75f), 15, "positive frac");
+        Assert::eq(floorToInt(-0.001f), -1, "small negative");
+        Assert::eq(floorToInt(-0.999f), -1, "near -1");
+        Assert::eq(floorToInt(-1.0f), -1, "exact -1");
+        Assert::eq(floorToInt(-1.001f), -2, "just below -1");
+        Assert::eq(floorToInt(-16.0f), -16, "exact -16");
+        Assert::eq(floorToInt(-16.25f), -17, "negative frac below -16");
+    }
+
+    @Test
+    @Order(2)
+    @Tag("math")
+    @DisplayName("absFloat returns non-negative magnitude for all signs")
+    public static void test_abs_float() {
+        Assert::approx_eq((float64)absFloat(0.0f), 0.0, 0.0001, "zero");
+        Assert::approx_eq((float64)absFloat(5.25f), 5.25, 0.0001, "positive");
+        Assert::approx_eq((float64)absFloat(-5.25f), 5.25, 0.0001, "negative");
+        Assert::approx_eq((float64)absFloat(-0.0001f), 0.0001, 0.00001, "tiny negative");
+    }
+
+    @Test
+    @Order(3)
+    @Tag("math")
+    @DisplayName("distanceSquaredXZ computes planar squared distance ignoring Y")
+    public static void test_distance_squared_xz() {
+        Vector3 origin = new Vector3(0.0f, 0.0f, 0.0f);
+        Vector3 sameXZDiffY = new Vector3(0.0f, 123.0f, 0.0f);
+        Vector3 diag = new Vector3(3.0f, -50.0f, 4.0f);
+        Vector3 neg = new Vector3(-3.0f, 10.0f, -4.0f);
+
+        Assert::approx_eq((float64)distanceSquaredXZ(origin, origin), 0.0, 0.0001, "same point");
+        Assert::approx_eq((float64)distanceSquaredXZ(origin, sameXZDiffY), 0.0, 0.0001, "ignores Y");
+        Assert::approx_eq((float64)distanceSquaredXZ(origin, diag), 25.0, 0.0001, "3-4-5 triangle");
+        Assert::approx_eq((float64)distanceSquaredXZ(diag, origin), 25.0, 0.0001, "symmetry");
+        Assert::approx_eq((float64)distanceSquaredXZ(diag, neg), 100.0, 0.0001, "opposite quadrants");
+    }
+
+    @Test
+    @Order(4)
+    @Tag("math")
+    @DisplayName("worldToChunkX and worldToChunkZ map half-width centered chunks accurately")
+    public static void test_world_to_chunk_coords() {
+        // Chunk 0 spans [-8, +8)
+        Assert::eq(worldToChunkX(0.0f), 0, "x=0 -> 0");
+        Assert::eq(worldToChunkX(-8.0f), 0, "x=-8 -> 0");
+        Assert::eq(worldToChunkX(7.99f), 0, "x=7.99 -> 0");
+        Assert::eq(worldToChunkX(8.0f), 1, "x=8 -> 1");
+        Assert::eq(worldToChunkX(-8.01f), -1, "x=-8.01 -> -1");
+        Assert::eq(worldToChunkX(23.99f), 1, "x=23.99 -> 1");
+        Assert::eq(worldToChunkX(24.0f), 2, "x=24 -> 2");
+        Assert::eq(worldToChunkX(32.0f), 2, "x=32 -> 2");
+        Assert::eq(worldToChunkX(-24.0f), -1, "x=-24 -> -1");
+        Assert::eq(worldToChunkX(-24.01f), -2, "x=-24.01 -> -2");
+
+        // Verify Z matches X logic
+        Assert::eq(worldToChunkZ(0.0f), 0, "z=0 -> 0");
+        Assert::eq(worldToChunkZ(-8.0f), 0, "z=-8 -> 0");
+        Assert::eq(worldToChunkZ(8.0f), 1, "z=8 -> 1");
+        Assert::eq(worldToChunkZ(-8.01f), -1, "z=-8.01 -> -1");
+        Assert::eq(worldToChunkZ(900.0f), 56, "z=900 -> 56");
+    }
+
+    @Test
+    @Order(5)
+    @Tag("math")
+    @DisplayName("packChunkKey produces distinct 64-bit keys across signed coordinates")
+    public static void test_pack_chunk_key_uniqueness() {
+        int64 k00 = packChunkKey(0, 0);
+        int64 k10 = packChunkKey(1, 0);
+        int64 k01 = packChunkKey(0, 1);
+        int64 km10 = packChunkKey(-1, 0);
+        int64 k0m1 = packChunkKey(0, -1);
+        int64 km1m1 = packChunkKey(-1, -1);
+        int64 kPosNeg = packChunkKey(100, -200);
+        int64 kNegPos = packChunkKey(-200, 100);
+
+        Assert::eq(k00, packChunkKey(0, 0), "deterministic (0,0)");
+        Assert::neq(k00, k10, "(0,0) != (1,0)");
+        Assert::neq(k00, k01, "(0,0) != (0,1)");
+        Assert::neq(k10, k01, "(1,0) != (0,1)");
+        Assert::neq(k00, km10, "(0,0) != (-1,0)");
+        Assert::neq(k00, k0m1, "(0,0) != (0,-1)");
+        Assert::neq(km10, k0m1, "(-1,0) != (0,-1)");
+        Assert::neq(km1m1, k00, "(-1,-1) != (0,0)");
+        Assert::neq(km1m1, km10, "(-1,-1) != (-1,0)");
+        Assert::neq(km1m1, k0m1, "(-1,-1) != (0,-1)");
+        Assert::neq(kPosNeg, kNegPos, "(100,-200) != (-200,100)");
+    }
+}

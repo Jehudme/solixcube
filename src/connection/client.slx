@@ -389,6 +389,18 @@ public class Client {
                 continue;
             }
 
+            if (pkt.packetType() == PacketType::PLAYER_TELEPORT) {
+                PlayerTeleportPacket tp = (PlayerTeleportPacket)pkt;
+                WriteLock<ClientNetState> guard = this.stateLock.write_lock();
+                if (tp != null && tp.entityUuid == guard.get().playerEntityUuid) {
+                    guard.get().pendingPlayerSync = null;
+                }
+                guard.get().inboundQueue.add(pkt);
+                this.inboundCount.store(guard.get().inboundQueue.size());
+                guard.unlock();
+                continue;
+            }
+
             WriteLock<ClientNetState> guard = this.stateLock.write_lock();
             guard.get().inboundQueue.add(pkt);
             this.inboundCount.store(guard.get().inboundQueue.size());

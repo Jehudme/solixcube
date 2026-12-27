@@ -1,0 +1,323 @@
+package solixcube;
+
+import raylib.*;
+import solix_test.*;
+
+@TestSuite("Wire Protocol & All 29 Packets")
+@Tag("unit")
+public class PacketTests {
+    private static Packet roundTrip(Packet input) {
+        input.clientId = 42L;
+        SerializedPacket raw = input.serialize();
+        int8[] frame = raw.encodeFrame();
+        SerializedPacket decodedRaw = SerializedPacket::decodeFrame(frame);
+        Assert::is_true(decodedRaw != null, "decodeFrame succeeded for type=" + PacketWire::packetTypeToInt(input.packetType()));
+        Assert::eq(decodedRaw.clientId, (int64)42L, "clientId preserved");
+        Assert::eq((int32)decodedRaw.type, (int32)input.packetType(), "packetType preserved");
+        Packet decoded = Packet::decode(decodedRaw);
+        Assert::is_true(decoded != null, "Packet::decode succeeded");
+        Assert::eq((int32)decoded.packetType(), (int32)input.packetType(), "decoded packetType matches");
+        Assert::eq(decoded.clientId, (int64)42L, "decoded clientId matches");
+        return decoded;
+    }
+
+    @Test
+    @Order(1)
+    @Tag("packets")
+    @DisplayName("PacketWire type bijection, BE int32/int64, UTF-8 strings, and malformed frames")
+    public static void test_packet_wire_primitives_and_frames() {
+        Assert::is_false(PacketWire::isValidPacketType(-1), "-1 invalid");
+        Assert::is_false(PacketWire::isValidPacketType(0), "0 invalid");
+        Assert::is_false(PacketWire::isValidPacketType(30), "30 invalid");
+
+        int32 rawType = 1;
+        while (rawType <= 29) {
+            Assert::is_true(PacketWire::isValidPacketType(rawType), "valid type " + rawType);
+            PacketType pt = PacketWire::packetTypeFromInt(rawType);
+            Assert::eq(PacketWire::packetTypeToInt(pt), rawType, "bijection for " + rawType);
+            rawType = rawType + 1;
+        }
+
+        // Int32 BE round-trip including negatives and extremes.
+        int8[] buf32 = new int8[16];
+        PacketWire::writeInt32BE(buf32, 0, 0);
+        PacketWire::writeInt32BE(buf32, 4, -1);
+        PacketWire::writeInt32BE(buf32, 8, 2147483647);
+        PacketWire::writeInt32BE(buf32, 12, -2147483648);
+        Assert::eq(PacketWire::readInt32BE(buf32, 0), 0, "int32 0");
+        Assert::eq(PacketWire::readInt32BE(buf32, 4), -1, "int32 -1");
+        Assert::eq(PacketWire::readInt32BE(buf32, 8), 2147483647, "int32 MAX");
+        Assert::eq(PacketWire::readInt32BE(buf32, 12), -2147483648, "int32 MIN");
+
+        // Int64 BE round-trip.
+        int8[] buf64 = new int8[24];
+        PacketWire::writeInt64BE(buf64, 0, 0L);
+        PacketWire::writeInt64BE(buf64, 8, -1L);
+        PacketWire::writeInt64BE(buf64, 16, 0x0102030405060708L);
+        Assert::eq(PacketWire::readInt64BE(buf64, 0), (int64)0L, "int64 0");
+        Assert::eq(PacketWire::readInt64BE(buf64, 8), (int64)-1L, "int64 -1");
+        Assert::eq(PacketWire::readInt64BE(buf64, 16), 0x0102030405060708L, "int64 pattern");
+
+        // Strings (empty, null, ASCII, UTF-8, truncated).
+        Assert::eq(PacketWire::stringToBytes(null).length, 0, "null string bytes");
+        Assert::eq(PacketWire::stringToBytes("").length, 0, "empty string bytes");
+        string sample = "SolixCube hello! 123";
+        int8[] sampleBytes = PacketWire::stringToBytes(sample);
+        int8[] strBuf = new int8[4 + sampleBytes.length];
+        PacketWire::writeStringBytes(strBuf, 0, sampleBytes);
+        Assert::eq(PacketWire::readString(strBuf, 0), sample, "string round-trip");
+        Assert::eq(PacketWire::readString(null, 0), "", "null buf readString");
+        Assert::eq(PacketWire::readString(new int8[2], 0), "", "short buf readString");
+
+        // Malformed frames return null.
+        Assert::is_true(SerializedPacket::decodeFrame(null) == null, "null frame");
+        Assert::is_true(SerializedPacket::decodeFrame(new int8[10]) == null, "short frame");
+
+        int8[] negLen = new int8[24];
+        PacketWire::writeInt32BE(negLen, 0, -5);
+        PacketWire::writeInt32BE(negLen, 4, 1);
+        Assert::is_true(SerializedPacket::decodeFrame(negLen) == null, "negative payloadLen");
+
+        int8[] truncPayload = new int8[24];
+        PacketWire::writeInt32BE(truncPayload, 0, 100);
+        PacketWire::writeInt32BE(truncPayload, 4, 1);
+        Assert::is_true(SerializedPacket::decodeFrame(truncPayload) == null, "truncated payload");
+
+        int8[] badType = new int8[24];
+        PacketWire::writeInt32BE(badType, 0, 0);
+        PacketWire::writeInt32BE(badType, 4, 99);
+        Assert::is_true(SerializedPacket::decodeFrame(badType) == null, "invalid packet type 99");
+
+        Assert::is_true(Packet::decode(null) == null, "Packet::decode(null)");
+    }
+
+    @Test
+    @Order(2)
+    @Tag("packets")
+    @DisplayName("Round-trip connect, disconnect, ping, entity sync, despawn, and command response packets")
+    public static void test_core_session_and_entity_packets() {
+        ConnectPacket connReq = (ConnectPacket)PacketTests::roundTrip(new ConnectPacket(42L, false));
+        Assert::is_false(connReq.isResponse, "CONNECT_REQUEST isResponse=false");
+
+        ConnectPacket connResp = (ConnectPacket)PacketTests::roundTrip(
+            new ConnectPacket(42L, 1005L, new Vector3(12.5f, 34.0f, -56.5f))
+        );
+        Assert::is_true(connResp.isResponse, "CONNECT_RESPONSE isResponse=true");
+        Assert::eq(connResp.playerEntityUuid, (int64)1005L, "playerEntityUuid");
+        Assert::approx_eq((float64)connResp.spawnPosition.x, 12.5, 0.005, "spawn x");
+        Assert::approx_eq((float64)connResp.spawnPosition.z, -56.5, 0.005, "spawn z");
+
+        DisconnectPacket disc = (DisconnectPacket)PacketTests::roundTrip(new DisconnectPacket(42L));
+        Assert::eq(disc.clientId, (int64)42L, "DISCONNECT_REQUEST");
+
+        PingPacket pingReq = PingPacket::newRequest(42L, 77L);
+        PingPacket pingReqDec = (PingPacket)PacketTests::roundTrip(pingReq);
+        Assert::is_false(pingReqDec.isResponse, "PING_REQUEST");
+        Assert::eq(pingReqDec.sequence, (int64)77L, "ping seq");
+
+        PingPacket pingRespDec = (PingPacket)PacketTests::roundTrip(pingReq.toResponse(42L));
+        Assert::is_true(pingRespDec.isResponse, "PING_RESPONSE");
+        Assert::eq(pingRespDec.sequence, (int64)77L, "ping resp seq");
+        Assert::eq(pingRespDec.sentTimeNanos, pingReq.sentTimeNanos, "ping sentTimeNanos preserved");
+
+        Player p1 = new Player(1001L, 1L, new Vector3(1.0f, 2.0f, 3.0f), true);
+        p1.isSprinting = true;
+        PlayerSyncPacket syncDec = (PlayerSyncPacket)PacketTests::roundTrip(new PlayerSyncPacket(1001L, p1.serialize()));
+        Assert::eq(syncDec.entityUuid, (int64)1001L, "PlayerSync uuid");
+        Assert::eq(syncDec.entityData.length, 41, "PlayerSync data len");
+
+        EntitySyncBatchPacket batch = new EntitySyncBatchPacket();
+        batch.addEntry(null);
+        batch.addEntry(p1);
+        Player p2 = new Player(1002L, 2L, new Vector3(-4.0f, 5.0f, 6.0f), true);
+        batch.addEntry(p2);
+        EntitySyncBatchPacket batchDec = (EntitySyncBatchPacket)PacketTests::roundTrip(batch);
+        Assert::eq(batchDec.entries.size(), 2, "batch 2 entries");
+        Assert::eq(batchDec.entries.get(0).uuid, (int64)1001L, "entry 0 uuid");
+        Assert::eq(batchDec.entries.get(1).uuid, (int64)1002L, "entry 1 uuid");
+        Assert::eq(batchDec.entries.get(1).ownerClientId, (int64)2L, "entry 1 owner");
+
+        EntityDespawnPacket despawnDec = (EntityDespawnPacket)PacketTests::roundTrip(new EntityDespawnPacket(1002L));
+        Assert::eq(despawnDec.entityUuid, (int64)1002L, "despawn uuid");
+
+        CommandResponsePacket cmdOk = (CommandResponsePacket)PacketTests::roundTrip(
+            new CommandResponsePacket(55L, true, 99L, "Created anchor")
+        );
+        Assert::eq(cmdOk.requestId, (int64)55L, "cmd requestId");
+        Assert::is_true(cmdOk.ok, "cmd ok");
+        Assert::eq(cmdOk.resultId, (int64)99L, "cmd resultId");
+        Assert::eq(cmdOk.message, "Created anchor", "cmd message");
+
+        CommandResponsePacket cmdErr = (CommandResponsePacket)PacketTests::roundTrip(
+            new CommandResponsePacket(56L, false, 0L, "Bad radius")
+        );
+        Assert::is_false(cmdErr.ok, "cmd err ok=false");
+        Assert::eq(cmdErr.message, "Bad radius", "cmd err message");
+    }
+
+    @Test
+    @Order(3)
+    @Tag("packets")
+    @DisplayName("Round-trip anchor, spawn, teleport, view radius, server info, and player list packets")
+    public static void test_admin_and_query_packets() {
+        AnchorCreateRequestPacket ancCreate = (AnchorCreateRequestPacket)PacketTests::roundTrip(
+            new AnchorCreateRequestPacket(10L, new Vector3(1.5f, 2.5f, -3.5f), 64.0f)
+        );
+        Assert::eq(ancCreate.requestId, (int64)10L, "ancCreate reqId");
+        Assert::approx_eq((float64)ancCreate.position.x, 1.5, 0.005, "ancCreate x");
+        Assert::approx_eq((float64)ancCreate.radius, 64.0, 0.005, "ancCreate radius");
+
+        AnchorRemoveRequestPacket ancRm = (AnchorRemoveRequestPacket)PacketTests::roundTrip(
+            new AnchorRemoveRequestPacket(11L, 7L)
+        );
+        Assert::eq(ancRm.anchorId, (int64)7L, "ancRm id");
+
+        AnchorSetPositionRequestPacket ancMove = (AnchorSetPositionRequestPacket)PacketTests::roundTrip(
+            new AnchorSetPositionRequestPacket(12L, 7L, new Vector3(10.0f, 20.0f, 30.0f))
+        );
+        Assert::eq(ancMove.anchorId, (int64)7L, "ancMove id");
+        Assert::approx_eq((float64)ancMove.position.y, 20.0, 0.005, "ancMove y");
+
+        AnchorSetRadiusRequestPacket ancRad = (AnchorSetRadiusRequestPacket)PacketTests::roundTrip(
+            new AnchorSetRadiusRequestPacket(13L, 7L, 128.0f)
+        );
+        Assert::eq(ancRad.anchorId, (int64)7L, "ancRad id");
+        Assert::approx_eq((float64)ancRad.radius, 128.0, 0.005, "ancRad radius");
+
+        AnchorListRequestPacket ancListReq = (AnchorListRequestPacket)PacketTests::roundTrip(
+            new AnchorListRequestPacket(14L)
+        );
+        Assert::eq(ancListReq.requestId, (int64)14L, "ancListReq");
+
+        AnchorListResponsePacket ancList = new AnchorListResponsePacket(14L);
+        ancList.addAnchor(1L, new Vector3(0.0f, 10.0f, 0.0f), 128.0f);
+        ancList.addAnchor(2L, new Vector3(50.0f, 20.0f, -50.0f), 64.0f);
+        AnchorListResponsePacket ancListDec = (AnchorListResponsePacket)PacketTests::roundTrip(ancList);
+        Assert::eq(ancListDec.anchors.size(), 2, "ancList count");
+        Assert::eq(ancListDec.anchors.get(1).id, (int64)2L, "ancList entry 1 id");
+        Assert::approx_eq((float64)ancListDec.anchors.get(1).radius, 64.0, 0.005, "ancList entry 1 radius");
+
+        SetSpawnRequestPacket setSpawn = (SetSpawnRequestPacket)PacketTests::roundTrip(
+            new SetSpawnRequestPacket(15L, new Vector3(4.0f, 5.0f, 6.0f))
+        );
+        Assert::approx_eq((float64)setSpawn.position.z, 6.0, 0.005, "setSpawn z");
+
+        TeleportPlayerRequestPacket tpNoOri = (TeleportPlayerRequestPacket)PacketTests::roundTrip(
+            new TeleportPlayerRequestPacket(16L, 1001L, new Vector3(1.0f, 2.0f, 3.0f))
+        );
+        Assert::is_false(tpNoOri.hasOrientation, "tpNoOri hasOrientation=false");
+        Assert::eq(tpNoOri.targetEntityUuid, (int64)1001L, "tpNoOri uuid");
+
+        TeleportPlayerRequestPacket tpOri = (TeleportPlayerRequestPacket)PacketTests::roundTrip(
+            new TeleportPlayerRequestPacket(17L, 1001L, new Vector3(1.0f, 2.0f, 3.0f), 1.5f, -0.25f)
+        );
+        Assert::is_true(tpOri.hasOrientation, "tpOri hasOrientation=true");
+        Assert::approx_eq((float64)tpOri.yaw, 1.5, 0.005, "tpOri yaw");
+        Assert::approx_eq((float64)tpOri.pitch, -0.25, 0.005, "tpOri pitch");
+
+        PlayerTeleportPacket pTp = (PlayerTeleportPacket)PacketTests::roundTrip(
+            new PlayerTeleportPacket(1001L, new Vector3(9.0f, 8.0f, 7.0f), true, -1.0f, 0.5f)
+        );
+        Assert::eq(pTp.entityUuid, (int64)1001L, "pTp uuid");
+        Assert::is_true(pTp.hasOrientation, "pTp hasOri");
+        Assert::approx_eq((float64)pTp.yaw, -1.0, 0.005, "pTp yaw");
+
+        SetViewRadiusRequestPacket viewReq = (SetViewRadiusRequestPacket)PacketTests::roundTrip(
+            new SetViewRadiusRequestPacket(18L, 256.0f)
+        );
+        Assert::approx_eq((float64)viewReq.radius, 256.0, 0.005, "viewReq radius");
+
+        ServerInfoRequestPacket infoReq = (ServerInfoRequestPacket)PacketTests::roundTrip(
+            new ServerInfoRequestPacket(19L)
+        );
+        Assert::eq(infoReq.requestId, (int64)19L, "infoReq");
+
+        ServerInfoResponsePacket info = new ServerInfoResponsePacket(19L);
+        info.spawnPosition = new Vector3(1.0f, 2.0f, 3.0f);
+        info.spawnAnchorId = 1L;
+        info.clientCount = 3;
+        info.loadedChunks = 120;
+        info.anchorCount = 4;
+        info.entityCount = 5;
+        info.tickRateTps = 20;
+        ServerInfoResponsePacket infoDec = (ServerInfoResponsePacket)PacketTests::roundTrip(info);
+        Assert::eq(infoDec.clientCount, 3, "info clientCount");
+        Assert::eq(infoDec.loadedChunks, 120, "info loadedChunks");
+        Assert::eq(infoDec.anchorCount, 4, "info anchorCount");
+        Assert::eq(infoDec.entityCount, 5, "info entityCount");
+        Assert::eq(infoDec.tickRateTps, 20, "info tps");
+
+        ListPlayersRequestPacket lpReq = (ListPlayersRequestPacket)PacketTests::roundTrip(
+            new ListPlayersRequestPacket(20L)
+        );
+        Assert::eq(lpReq.requestId, (int64)20L, "lpReq");
+
+        ListPlayersResponsePacket lp = new ListPlayersResponsePacket(20L);
+        lp.addPlayer(1L, 1001L, new Vector3(2.0f, 3.0f, 4.0f), 128.0f);
+        lp.addPlayer(2L, 1002L, new Vector3(-2.0f, 3.0f, -4.0f), 96.0f);
+        ListPlayersResponsePacket lpDec = (ListPlayersResponsePacket)PacketTests::roundTrip(lp);
+        Assert::eq(lpDec.players.size(), 2, "lp count");
+        Assert::eq(lpDec.players.get(1).clientId, (int64)2L, "lp entry 1 clientId");
+        Assert::approx_eq((float64)lpDec.players.get(1).viewRadius, 96.0, 0.005, "lp entry 1 viewRadius");
+    }
+
+    @Test
+    @Order(4)
+    @Tag("packets")
+    @DisplayName("Round-trip chat, block set/update, and chunk data request/response packets")
+    public static void test_chat_block_and_chunk_packets() {
+        ChatMessagePacket chatReq = (ChatMessagePacket)PacketTests::roundTrip(
+            new ChatMessagePacket(30L, "Hello SolixCube!")
+        );
+        Assert::eq(chatReq.requestId, (int64)30L, "chatReq id");
+        Assert::eq(chatReq.message, "Hello SolixCube!", "chatReq msg");
+
+        ChatBroadcastPacket chatBcast = (ChatBroadcastPacket)PacketTests::roundTrip(
+            new ChatBroadcastPacket(7L, "Player #7", "hi there")
+        );
+        Assert::eq(chatBcast.senderClientId, (int64)7L, "chatBcast senderId");
+        Assert::eq(chatBcast.senderName, "Player #7", "chatBcast senderName");
+        Assert::eq(chatBcast.message, "hi there", "chatBcast msg");
+
+        BlockSetRequestPacket blockSet = (BlockSetRequestPacket)PacketTests::roundTrip(
+            new BlockSetRequestPacket(31L, -42, 63, 128, (uint8)BLOCK_TYPE::GLASS)
+        );
+        Assert::eq(blockSet.bx, -42, "blockSet bx");
+        Assert::eq(blockSet.by, 63, "blockSet by");
+        Assert::eq(blockSet.bz, 128, "blockSet bz");
+        Assert::eq((int32)blockSet.blockId, (int32)BLOCK_TYPE::GLASS, "blockSet blockId");
+
+        BlockUpdatePacket blockUpd = (BlockUpdatePacket)PacketTests::roundTrip(
+            new BlockUpdatePacket(5L, -42, 63, 128, (uint8)0)
+        );
+        Assert::eq(blockUpd.sourceClientId, (int64)5L, "blockUpd source");
+        Assert::eq(blockUpd.bx, -42, "blockUpd bx");
+        Assert::eq((int32)blockUpd.blockId, 0, "blockUpd break id=0");
+
+        ChunkDataRequestPacket cdReq = (ChunkDataRequestPacket)PacketTests::roundTrip(
+            new ChunkDataRequestPacket(32L, -10, 25)
+        );
+        Assert::eq(cdReq.cx, -10, "cdReq cx");
+        Assert::eq(cdReq.cz, 25, "cdReq cz");
+
+        int8[] sampleDelta = new int8[17];
+        PacketWire::writeInt32BE(sampleDelta, 0, -10);
+        PacketWire::writeInt32BE(sampleDelta, 4, 25);
+        PacketWire::writeInt32BE(sampleDelta, 8, 1);
+        PacketWire::writeInt32BE(sampleDelta, 12, 42);
+        sampleDelta[16] = (int8)BLOCK_TYPE::BRICK;
+
+        ChunkDataResponsePacket cdResp = (ChunkDataResponsePacket)PacketTests::roundTrip(
+            new ChunkDataResponsePacket(32L, -10, 25, sampleDelta)
+        );
+        Assert::eq(cdResp.cx, -10, "cdResp cx");
+        Assert::eq(cdResp.cz, 25, "cdResp cz");
+        Assert::eq(cdResp.data.length, 17, "cdResp len");
+        Assert::eq((int32)cdResp.data[16], (int32)BLOCK_TYPE::BRICK, "cdResp byte preserved");
+
+        ChunkDataResponsePacket cdEmpty = (ChunkDataResponsePacket)PacketTests::roundTrip(
+            new ChunkDataResponsePacket(33L, 0, 0, null)
+        );
+        Assert::eq(cdEmpty.data.length, 0, "cdEmpty null normalized to empty array");
+    }
+}

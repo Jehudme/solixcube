@@ -359,11 +359,11 @@ public class TerminalOverlay implements Node {
         if (text == null) {
             return;
         }
-        List<string> lines = CliLexer::split_by_char(text, '\n');
+        string[] lines = CliLexer::split_by_char(text, '\n');
         float64 now = GetTime();
         int32 idx = 0;
-        while (idx < lines.size()) {
-            string line = lines.get(idx);
+        while (idx < lines.length) {
+            string line = lines[idx];
             this.messages.add(new TerminalLine(line, color, now));
             idx = idx + 1;
         }
@@ -507,9 +507,9 @@ public class TerminalOverlay implements Node {
         }
 
         if (IsKeyPressed(KeyboardKey::KEY_TAB) && this.inputText.length > 0 && this.inputText[0] == '/') {
-            List<string> matches = this.cli.complete(this.inputText);
-            if (matches.size() == 1) {
-                string suggestion = matches.get(0);
+            string[] matches = this.cli.complete(this.inputText);
+            if (matches.length == 1) {
+                string suggestion = matches[0];
                 // Replace the last token stem after whitespace or '/'.
                 int32 cut = this.inputText.length;
                 while (cut > 0 && this.inputText[cut - 1] != ' ' && this.inputText[cut - 1] != '/') {
@@ -517,14 +517,14 @@ public class TerminalOverlay implements Node {
                 }
                 string prefix = CliLexer::substring(this.inputText, 0, cut);
                 this.inputText = prefix + suggestion;
-            } else if (matches.size() > 1) {
+            } else if (matches.length > 1) {
                 string joined = "Matches: ";
                 int32 mi = 0;
-                while (mi < matches.size()) {
+                while (mi < matches.length) {
                     if (mi > 0) {
                         joined = joined + ", ";
                     }
-                    joined = joined + matches.get(mi);
+                    joined = joined + matches[mi];
                     mi = mi + 1;
                 }
                 this.addMessage(joined, Color::SKYBLUE);

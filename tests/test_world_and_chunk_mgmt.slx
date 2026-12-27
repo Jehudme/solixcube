@@ -1,0 +1,374 @@
+package solixcube;
+
+import raylib.*;
+import solix.collections.List;
+import solix.core.Exception;
+import solix.core.String;
+import solix.io.Directory;
+import solix.io.File;
+import solix.io.Path;
+import solix_test.*;
+
+class AnchorCallbackCounter {
+    public static int32 calls = 0;
+    public static int64 lastId = 0L;
+
+    public static void onAnchorUpdate(Application app, int64 anchorId) {
+        AnchorCallbackCounter::calls = AnchorCallbackCounter::calls + 1;
+        AnchorCallbackCounter::lastId = anchorId;
+    }
+}
+
+@TestSuite("World & ChunkManagement")
+@Tag("unit")
+public class WorldAndChunkMgmtTests {
+    private static string TEST_DIR = "./worlds/test_solixcube_world_mgmt";
+    private static string PERSIST_DIR = "./worlds/test_solixcube_persist";
+
+    private static void removeDirSafe(string path) {
+        try {
+            if (Directory::exists(path)) {
+                Directory::delete_with_recursive(new String(path), true);
+            }
+        } catch (Exception ex) {
+        }
+    }
+
+    @BeforeAll
+    public static void setup() {
+        Logger::DEBUG_ENABLED = false;
+        BlockModelRegistry::init(true);
+        WorldAndChunkMgmtTests::removeDirSafe(WorldAndChunkMgmtTests::TEST_DIR);
+        WorldAndChunkMgmtTests::removeDirSafe(WorldAndChunkMgmtTests::PERSIST_DIR);
+    }
+
+    @AfterAll
+    public static void teardown() {
+        WorldAndChunkMgmtTests::removeDirSafe(WorldAndChunkMgmtTests::TEST_DIR);
+        WorldAndChunkMgmtTests::removeDirSafe(WorldAndChunkMgmtTests::PERSIST_DIR);
+    }
+
+    @Test
+    @Order(1)
+    @Tag("world")
+    @DisplayName("World headless init creates spawn anchor, updates spawn, and shuts down idempotently")
+    public static void test_world_lifecycle_and_spawn() {
+        World world = new World(1337L, new Path(WorldAndChunkMgmtTests::TEST_DIR), true);
+        Assert::is_true(world.isHeadless(), "headless mode");
+        Assert::eq(world.getSeed(), (int64)1337L, "seed matches");
+        Assert::is_true(world.getGenerator() != null, "generator initialized");
+        Assert::is_true(world.getChunkManager() != null, "chunkManager initialized");
+        Assert::is_true(world.getSpawnAnchorId() > 0L, "spawn anchor created");
+        Assert::is_true(world.getChunkManager().hasAnchor(world.getSpawnAnchorId()), "spawn anchor exists");
+        Assert::is_true(world.getChunkManager().loadedChunkCount() > 0, "spawn chunks loaded");
+
+        // Null spawn update ignored.
+        Vector3 prevSpawn = world.getSpawnPosition();
+        world.setSpawnPosition(null);
+        Assert::approx_eq((float64)world.getSpawnPosition().x, (float64)prevSpawn.x, 0.001, "null spawn ignored");
+
+        // Valid spawn update moves both World spawn and spawn anchor.
+        Vector3 nextSpawn = new Vector3(48.0f, 32.0f, -64.0f);
+        world.setSpawnPosition(nextSpawn);
+        Assert::approx_eq((float64)world.getSpawnPosition().x, 48.0, 0.001, "spawn x updated");
+        Assert::approx_eq((float64)world.getSpawnPosition().y, 32.0, 0.001, "spawn y updated");
+        Assert::approx_eq((float64)world.getSpawnPosition().z, -64.0, 0.001, "spawn z updated");
+        ChunkAnchor spawnAnchor = world.getChunkManager().getAnchor(world.getSpawnAnchorId());
+        Assert::approx_eq((float64)spawnAnchor.position.x, 48.0, 0.001, "spawn anchor x moved");
+        Assert::approx_eq((float64)spawnAnchor.position.z, -64.0, 0.001, "spawn anchor z moved");
+
+        // Headless render calls must be safe no-ops.
+        world.render(null);
+        world.renderWithCamera(null, nextSpawn, new Vector3(0.0f, 0.0f, 1.0f));
+        world.updateHeadless();
+
+        // Double shutdown must be safe and idempotent.
+        world.shutdown();
+        world.shutdown();
+    }
+
+    @Test
+    @Order(2)
+    @Tag("chunks")
+    @DisplayName("ChunkManagement anchor CRUD, radius checks, callbacks, and chunk unloading work accurately")
+    public static void test_anchor_crud_callbacks_and_unloading() {
+        ChunkGenerator gen = new ChunkGenerator(1337L);
+        ChunkManagement cm = new ChunkManagement(gen, new Path(WorldAndChunkMgmtTests::TEST_DIR), true);
+        // Headless ChunkManagement auto-creates 1 spawn anchor; remove it to test clean zero-anchor unloading.
+        int64 spawnId = cm.getSpawnAnchorId();
+        Assert::is_true(spawnId > 0L, "spawn anchor present");
+        cm.removeAnchor(spawnId);
+        cm.updateHeadless();
+        Assert::eq(cm.anchorCount(), 0, "0 anchors after removing spawn");
+        Assert::eq(cm.loadedChunkCount(), 0, "0 chunks after removing last anchor");
+
+        Assert::is_false(cm.isChunkInRadius(0, 0, null, 64.0f), "null center returns false");
+        Assert::is_true(cm.isChunkInRadius(0, 0, new Vector3(0.0f, 0.0f, 0.0f), 16.0f), "origin inside radius");
+        Assert::is_true(cm.isChunkInRadius(1, 0, new Vector3(0.0f, 0.0f, 0.0f), 16.0f), "boundary chunk inside");
+        Assert::is_false(cm.isChunkInRadius(2, 0, new Vector3(0.0f, 0.0f, 0.0f), 16.0f), "far chunk outside");
+
+        AnchorCallbackCounter::calls = 0;
+        AnchorCallbackCounter::lastId = 0L;
+        int64 aid = cm.createAnchor(new Vector3(0.0f, 10.0f, 0.0f), 32.0f, AnchorCallbackCounter::onAnchorUpdate);
+        Assert::is_true(cm.hasAnchor(aid), "anchor created");
+        Assert::eq(cm.anchorCount(), 1, "anchor count 1");
+        Assert::eq(cm.allAnchors().size(), 1, "allAnchors size 1");
+        Assert::is_true(cm.getChunk(0, 0) != null, "chunk (0,0) loaded by anchor");
+        Assert::is_true(cm.getAnchor(99999L) == null, "missing anchor returns null");
+
+        // Update invokes anchor callback.
+        cm.update(null);
+        Assert::eq(AnchorCallbackCounter::calls, 1, "callback invoked once");
+        Assert::eq(AnchorCallbackCounter::lastId, aid, "callback received anchor id");
+
+        // Changing callback to null stops invocations.
+        cm.setUpdateCallback(aid, null);
+        cm.update(null);
+        Assert::eq(AnchorCallbackCounter::calls, 1, "null callback not invoked");
+
+        // Moving anchor far away loads new chunks and unloads old chunk (0,0).
+        cm.setAnchorPosition(aid, new Vector3(320.0f, 10.0f, 320.0f));
+        cm.updateHeadless();
+        Assert::is_true(cm.getChunk(0, 0) == null, "old chunk (0,0) unloaded");
+        Assert::is_true(cm.getChunk(20, 20) != null, "new chunk (20,20) loaded");
+
+        // Expanding radius loads farther chunks.
+        int32 countBefore = cm.loadedChunkCount();
+        cm.setAnchorRadius(aid, 64.0f);
+        cm.updateHeadless();
+        Assert::is_true(cm.loadedChunkCount() > countBefore, "expanding radius loads more chunks");
+
+        // Removing anchor unloads all chunks on next updateHeadless.
+        cm.removeAnchor(aid);
+        Assert::is_false(cm.hasAnchor(aid), "anchor removed");
+        cm.updateHeadless();
+        Assert::eq(cm.loadedChunkCount(), 0, "all chunks unloaded");
+
+        cm.shutdown();
+    }
+
+    @Test
+    @Order(3)
+    @Tag("chunks")
+    @DisplayName("Chunk load/free, setBlockId, border dirtying, reloadAllChunks, and debug stats")
+    public static void test_chunk_load_block_edits_and_stats() {
+        ChunkGenerator gen = new ChunkGenerator(1337L);
+        ChunkManagement cm = new ChunkManagement(gen, new Path(WorldAndChunkMgmtTests::TEST_DIR), true);
+        cm.removeAnchor(cm.getSpawnAnchorId());
+        cm.updateHeadless();
+
+        // getLoadedBlockId on unloaded chunk must return 0 without generating it.
+        Assert::eq((int32)cm.getLoadedBlockId(0, 20, 0), 0, "unloaded block reads 0");
+        Assert::eq(cm.loadedChunkCount(), 0, "getLoadedBlockId does not load chunk");
+
+        // setBlockId with loadIfMissing=false fails when chunk not loaded.
+        Assert::is_false(cm.setBlockId(0, 20, 0, (uint8)BLOCK_TYPE::BRICK, false), "setBlockId unloaded returns false");
+
+        // Out-of-bounds Y rejected even with loadIfMissing=true.
+        Assert::is_false(cm.setBlockId(0, 500, 0, (uint8)BLOCK_TYPE::BRICK, true), "setBlockId oob Y returns false");
+
+        // loadChunk is idempotent.
+        Chunk c00 = cm.loadChunk(0, 0);
+        Chunk c00Again = cm.loadChunk(0, 0);
+        Assert::is_true(c00 == c00Again, "loadChunk returns same instance");
+
+        // Load left neighbor (-1, 0) and edit border voxel (lx == 0 -> wx == -8) to verify neighbor dirtying.
+        Chunk cNeg = cm.loadChunk(-1, 0);
+        cNeg.ensureTerrainGenerated(gen);
+        cNeg.isDirty = false;
+        Assert::is_true(cm.setBlockId(-8, 20, 0, (uint8)BLOCK_TYPE::BRICK, false), "border block set");
+        Assert::is_true(cNeg.isDirty, "left neighbor marked dirty on lx==0 edit");
+        Assert::eq((int32)cm.getLoadedBlockId(-8, 20, 0), (int32)BLOCK_TYPE::BRICK, "getLoadedBlockId reads placed BRICK");
+
+        // Global position block API round-trip.
+        Vector3 gPos = new Vector3(1.0f, 30.0f, 1.0f);
+        cm.setBlockAtGlobalPosition(gPos, BlockFactory::create(BLOCK_TYPE::GLASS, gPos));
+        Block gotBlock = cm.getBlockAtGlobalPosition(gPos);
+        Assert::is_true(gotBlock != null && gotBlock.getType() == BLOCK_TYPE::GLASS, "global block get/set");
+
+        // Debug stats consistency.
+        int32[] stats = new int32[4];
+        cm.populateDebugStats(stats);
+        Assert::eq(stats[0], cm.loadedChunkCount(), "stats loaded == loadedChunkCount");
+        Assert::eq(stats[1], cm.dirtyChunkCount(), "stats dirty == dirtyChunkCount");
+        Assert::eq(stats[2], cm.totalFaceCount(), "stats faces == totalFaceCount");
+        Assert::eq(stats[3], cm.totalBlockCount(), "stats blocks == totalBlockCount");
+        Assert::is_true(stats[3] > 0, "totalBlockCount > 0");
+
+        // reloadAllChunks clears inFlight/builtNeighborMask and bumps version via markDirty.
+        int32 verBeforeReload = c00.version.load();
+        c00.inFlight.store(true);
+        c00.builtNeighborMask = 15;
+        c00.isDirty = false;
+        int32 reloaded = cm.reloadAllChunks();
+        Assert::eq(reloaded, cm.loadedChunkCount(), "reloadAllChunks count matches");
+        Assert::is_false(c00.inFlight.load(), "reloadAllChunks clears inFlight");
+        Assert::eq(c00.builtNeighborMask, 0, "reloadAllChunks resets builtNeighborMask");
+        Assert::is_true(c00.version.load() > verBeforeReload, "reloadAllChunks called markDirty");
+
+        // freeChunk marks chunk unloaded and removes from cache.
+        cm.freeChunk(0, 0);
+        Assert::is_true(c00.isUnloaded.load(), "freeChunk marks isUnloaded");
+        Assert::is_true(cm.getChunk(0, 0) == null, "freeChunk removes from map");
+
+        cm.shutdown();
+    }
+
+    @Test
+    @Order(4)
+    @Tag("persistence")
+    @DisplayName("Headless disk persistence saves and reloads chunk .slxc deltas accurately")
+    public static void test_disk_delta_persistence_roundtrip() {
+        WorldAndChunkMgmtTests::removeDirSafe(WorldAndChunkMgmtTests::PERSIST_DIR);
+        ChunkGenerator gen = new ChunkGenerator(1337L);
+        Path savePath = new Path(WorldAndChunkMgmtTests::PERSIST_DIR);
+
+        ChunkManagement cm1 = new ChunkManagement(gen, savePath, true);
+        cm1.removeAnchor(cm1.getSpawnAnchorId());
+        cm1.updateHeadless();
+
+        Assert::is_true(cm1.setBlockId(2, 25, 3, (uint8)BLOCK_TYPE::BRICK, true), "place BRICK");
+        Assert::is_true(cm1.setBlockId(3, -5, 3, (uint8)0, true), "break underground block to AIR");
+        int32 saved = cm1.saveDirtyChunkDeltas();
+        Assert::eq(saved, 1, "saved 1 dirty chunk delta");
+        Assert::is_true(File::exists(WorldAndChunkMgmtTests::PERSIST_DIR + "/chunks/c_0_0.slxc"), ".slxc file created");
+        cm1.shutdown();
+
+        // Load fresh ChunkManagement on same directory and verify persisted deltas restore cleanly.
+        ChunkManagement cm2 = new ChunkManagement(gen, savePath, true);
+        Chunk reloaded = cm2.loadChunk(0, 0);
+        Assert::is_true(reloaded != null, "chunk reloaded");
+        Assert::is_false(reloaded.deltaDirty, "deltaDirty cleared after load");
+        Assert::eq((int32)cm2.getLoadedBlockId(2, 25, 3), (int32)BLOCK_TYPE::BRICK, "persisted BRICK restored");
+        Assert::eq((int32)cm2.getLoadedBlockId(3, -5, 3), 0, "persisted AIR break restored");
+
+        // applyChunkDelta handles null/short/valid payloads cleanly.
+        Assert::eq(cm2.applyChunkDelta(0, 0, null), 0, "applyChunkDelta null");
+        Assert::eq(cm2.applyChunkDelta(0, 0, new int8[4]), 0, "applyChunkDelta short");
+        Assert::eq(cm2.applyChunkDelta(99, 99, new int8[12]), 0, "applyChunkDelta missing chunk");
+
+        Chunk tmp = new Chunk(0, 0);
+        tmp.recordBlockDelta(10, 90, 10, (uint8)BLOCK_TYPE::ICE);
+        int32 applied = cm2.applyChunkDelta(0, 0, tmp.serialize());
+        Assert::eq(applied, 1, "applyChunkDelta applied 1 block");
+        Assert::eq((int32)reloaded.getBlockIdRaw(10, 90, 10), (int32)BLOCK_TYPE::ICE, "applied ICE visible");
+
+        cm2.shutdown();
+    }
+
+    @Test
+    @Order(5)
+    @Tag("entities")
+    @DisplayName("Entity spatial registry migrates chunks, collects by radius, and clears dirty flags")
+    public static void test_entity_spatial_registry_and_radius_query() {
+        World world = new World(1337L, new Path(WorldAndChunkMgmtTests::TEST_DIR), true);
+        ChunkManagement cm = world.getChunkManager();
+
+        Player p1 = new Player(101L, 1L, new Vector3(0.0f, 12.0f, 0.0f), true);
+        Player p2 = new Player(102L, 2L, new Vector3(20.0f, 12.0f, 0.0f), true);
+        Player pFar = new Player(103L, 3L, new Vector3(500.0f, 12.0f, 500.0f), true);
+
+        cm.registerEntity(null);
+        cm.registerEntity(p1);
+        cm.registerEntity(p2);
+        cm.registerEntity(pFar);
+
+        Assert::eq(cm.entityCount(), 3, "3 registered entities");
+        Assert::eq(cm.allEntities().size(), 3, "allEntities returns 3");
+        Assert::is_true(cm.getEntityByUuid(101L) == p1, "lookup p1");
+        Assert::is_true(cm.getEntityByUuid(999L) == null, "lookup missing returns null");
+
+        Chunk c00 = cm.getChunk(0, 0);
+        Assert::is_true(c00 != null && c00.hasEntity(101L), "p1 in chunk (0,0)");
+
+        // Radius query excludes self and far entity.
+        List<Entity> near = cm.collectEntitiesInRadius(new Vector3(0.0f, 12.0f, 0.0f), 64.0f, 101L);
+        Assert::eq(near.size(), 1, "only p2 within 64m of p1");
+        Assert::eq(near.get(0).uuid, (int64)102L, "near entity is p2");
+
+        // Move p1 to chunk (2, 0) and verify migration.
+        p1.position = new Vector3(32.0f, 12.0f, 0.0f);
+        cm.syncEntityChunk(p1);
+        Assert::is_false(c00.hasEntity(101L), "p1 left chunk (0,0)");
+        Chunk c20 = cm.getChunk(2, 0);
+        Assert::is_true(c20 != null && c20.hasEntity(101L), "p1 entered chunk (2,0)");
+
+        // clearEntityDirtyFlags clears dirty on all entities.
+        p1.dirty = true;
+        p2.dirty = true;
+        cm.clearEntityDirtyFlags();
+        Assert::is_false(p1.dirty || p2.dirty, "dirty flags cleared");
+
+        // Unregister removes from both global map and chunk.
+        cm.unregisterEntity(999L);
+        cm.unregisterEntity(101L);
+        Assert::eq(cm.entityCount(), 2, "2 entities after unregister");
+        Assert::is_false(c20.hasEntity(101L), "p1 removed from chunk (2,0)");
+        Assert::is_true(cm.getEntityByUuid(101L) == null, "p1 removed from global map");
+
+        world.shutdown();
+    }
+
+    @Test
+    @Order(6)
+    @Tag("raycast")
+    @DisplayName("DDA raycast hits all 6 faces with exact neighbor coords and misses out of range")
+    public static void test_dda_raycast_all_six_faces() {
+        ChunkGenerator gen = new ChunkGenerator(1337L);
+        ChunkManagement cm = new ChunkManagement(gen, new Path(WorldAndChunkMgmtTests::TEST_DIR), true);
+        cm.removeAnchor(cm.getSpawnAnchorId());
+        cm.updateHeadless();
+
+        Chunk chunk = cm.loadChunk(0, 0);
+        // Place isolated BRICK target high in the sky at world (0, 50, 0).
+        Assert::is_true(cm.setBlockId(0, 50, 0, (uint8)BLOCK_TYPE::BRICK, true), "place target brick");
+
+        // From +X looking -X -> hits RIGHT face, neighbor at (1, 50, 0)
+        BlockHit hitRight = cm.findBlock(new Vector3(3.5f, 50.5f, 0.5f), new Vector3(-1.0f, 0.0f, 0.0f));
+        Assert::is_true(hitRight != null, "hit RIGHT");
+        Assert::eq(hitRight.blockName, "brick", "blockName brick");
+        Assert::eq((int32)hitRight.face, (int32)BLOCK_FACE::RIGHT, "RIGHT face");
+        Assert::eq(hitRight.bx, 0, "bx=0"); Assert::eq(hitRight.by, 50, "by=50"); Assert::eq(hitRight.bz, 0, "bz=0");
+        Assert::eq(hitRight.neighborBx, 1, "neighbor +X");
+
+        // From -X looking +X -> hits LEFT face, neighbor at (-1, 50, 0)
+        BlockHit hitLeft = cm.findBlock(new Vector3(-3.5f, 50.5f, 0.5f), new Vector3(1.0f, 0.0f, 0.0f));
+        Assert::is_true(hitLeft != null, "hit LEFT");
+        Assert::eq((int32)hitLeft.face, (int32)BLOCK_FACE::LEFT, "LEFT face");
+        Assert::eq(hitLeft.neighborBx, -1, "neighbor -X");
+
+        // From +Y looking -Y -> hits TOP face, neighbor at (0, 51, 0)
+        BlockHit hitTop = cm.findBlock(new Vector3(0.5f, 53.5f, 0.5f), new Vector3(0.0f, -1.0f, 0.0f));
+        Assert::is_true(hitTop != null, "hit TOP");
+        Assert::eq((int32)hitTop.face, (int32)BLOCK_FACE::TOP, "TOP face");
+        Assert::eq(hitTop.neighborBy, 51, "neighbor +Y");
+
+        // From -Y looking +Y -> hits BOTTOM face, neighbor at (0, 49, 0)
+        BlockHit hitBottom = cm.findBlock(new Vector3(0.5f, 47.5f, 0.5f), new Vector3(0.0f, 1.0f, 0.0f));
+        Assert::is_true(hitBottom != null, "hit BOTTOM");
+        Assert::eq((int32)hitBottom.face, (int32)BLOCK_FACE::BOTTOM, "BOTTOM face");
+        Assert::eq(hitBottom.neighborBy, 49, "neighbor -Y");
+
+        // From +Z looking -Z -> hits FRONT face, neighbor at (0, 50, 1)
+        BlockHit hitFront = cm.findBlock(new Vector3(0.5f, 50.5f, 3.5f), new Vector3(0.0f, 0.0f, -1.0f));
+        Assert::is_true(hitFront != null, "hit FRONT");
+        Assert::eq((int32)hitFront.face, (int32)BLOCK_FACE::FRONT, "FRONT face");
+        Assert::eq(hitFront.neighborBz, 1, "neighbor +Z");
+
+        // From -Z looking +Z -> hits BACK face, neighbor at (0, 50, -1)
+        BlockHit hitBack = cm.findBlock(new Vector3(0.5f, 50.5f, -3.5f), new Vector3(0.0f, 0.0f, 1.0f));
+        Assert::is_true(hitBack != null, "hit BACK");
+        Assert::eq((int32)hitBack.face, (int32)BLOCK_FACE::BACK, "BACK face");
+        Assert::eq(hitBack.neighborBz, -1, "neighbor -Z");
+
+        // Miss when looking away into sky.
+        Assert::is_true(cm.findBlock(new Vector3(0.5f, 55.0f, 0.5f), new Vector3(0.0f, 1.0f, 0.0f)) == null, "sky ray misses");
+
+        // Miss when target beyond raycastMaxDistance.
+        cm.raycastMaxDistance = 1.5f;
+        Assert::is_true(cm.findBlock(new Vector3(5.5f, 50.5f, 0.5f), new Vector3(-1.0f, 0.0f, 0.0f)) == null, "out-of-range ray misses");
+
+        Assert::is_true(chunk != null, "chunk still valid");
+        cm.shutdown();
+    }
+}
